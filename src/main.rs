@@ -1599,6 +1599,7 @@ impl App {
             let mut dragged_now: Option<u64> = None;
             let mut menu_link_search: Option<u64> = None;
             let mut menu_delete: Option<u64> = None;
+            let mut hover_tip: Option<(String, String)> = None;
             let shift_down = ui.input(|i| i.modifiers.shift);
             for (id, ts, snippet) in &nodes {
                 let Some(&pos) = self.graph_pos.get(id) else { continue };
@@ -1696,14 +1697,29 @@ impl App {
                     let t = chrono::DateTime::from_timestamp(*ts, 0)
                         .map(|x| x.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
                         .unwrap_or_default();
-                    node_resp.on_hover_ui(|ui| {
-                        ui.set_max_width(280.0);
-                        ui.label(egui::RichText::new(t).strong());
-                        ui.label(snippet);
-                        ui.label(
-                            egui::RichText::new("клик — открыть панель записи").small().weak(),
-                        );
-                    });
+                    hover_tip = Some((t, (*snippet).to_string()));
+                }
+            }
+
+            // мгновенная подсказка у курсора — без штатной задержки тултипов egui
+            if let Some((date, snip)) = &hover_tip {
+                if let Some(ptr) = ui.input(|i| i.pointer.latest_pos()) {
+                    egui::Area::new("graph_hover_tip".into())
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(ptr + egui::vec2(16.0, 12.0))
+                        .interactable(false)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_max_width(280.0);
+                                ui.label(egui::RichText::new(date).strong());
+                                ui.label(snip);
+                                ui.label(
+                                    egui::RichText::new("клик — открыть панель записи")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                        });
                 }
             }
 
