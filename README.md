@@ -35,6 +35,8 @@ Cloud speech services (Google, Yandex) send your voice to third parties and char
 ### Other
 
 - **In-app product news** — a feed from resh-team.ru with a disk cache (works offline).
+- **Self-updates** — checks resh-team.ru for new versions at startup and from settings; one-click download and restart-to-install.
+- **Support the author** — a Boosty donation link on the About screen.
 - **Journal encryption**: AES-256-GCM, key derived from the passcode; lock button, unlock by entering the code.
 - **System tray**: minimize to tray, single instance.
 - Themes, microphone selection, recognition language (Russian/English/Ukrainian).
@@ -130,6 +132,8 @@ Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-jou
 ### Прочее
 
 - **Новости продукта** внутри приложения — лента с сайта resh-team.ru с дисковым кэшем (работает офлайн).
+- **Самообновление** — проверка новых версий на resh-team.ru при запуске и из настроек; скачивание и установка перезапуском в один клик.
+- **Поддержка автора** — кнопка доната Boosty («угостить кофе») на экране «О разработчике».
 - **Шифрование журнала кодом**: AES-256-GCM, ключ выводится из кода; блокировка по кнопке, разблокировка вводом кода.
 - **Системный трей**: сворачивание в трей, один экземпляр приложения (мьютекс).
 - Темы оформления, выбор микрофона, язык распознавания (русский/английский/украинский).

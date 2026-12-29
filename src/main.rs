@@ -12,6 +12,7 @@ mod linker;
 mod mic;
 mod paste;
 mod semantic;
+mod updater;
 mod telegram;
 mod tray;
 
@@ -58,6 +59,9 @@ struct Config {
     /// семантические связи: докачиваемая модель эмбеддингов для синонимов и перефразов
     #[serde(default)]
     semantic_links: bool,
+    /// id новостей, которые пользователь уже видел (для счётчика непрочитанных)
+    #[serde(default)]
+    news_seen: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -127,6 +131,7 @@ fn load_config() -> Config {
         mic_device: String::new(),
         pin_declined: false,
         semantic_links: false,
+        news_seen: Vec::new(),
     }
 }
 
@@ -475,6 +480,8 @@ struct App {
     sem_model: Option<semantic::SharedModel>,
     sem_rx: Option<std::sync::mpsc::Receiver<semantic::SemMsg>>,
     embeddings_shared: std::sync::Arc<std::sync::Mutex<semantic::Embeddings>>,
+    upd_state: updater::UpdState,
+    upd_rx: Option<Receiver<updater::UpdMsg>>,
 }
 
 pub fn beep(ok: bool) {
@@ -811,6 +818,8 @@ impl App {
             sem_model: None,
             sem_rx: None,
             embeddings_shared: std::sync::Arc::new(std::sync::Mutex::new(semantic::load_embeddings())),
+            upd_state: updater::UpdState::Unknown,
+            upd_rx: None,
             recording: false,
             rec_level: 0.0,
             cfg,
@@ -825,6 +834,7 @@ impl App {
         if app.cfg.semantic_links {
             app.start_semantic(&cc.egui_ctx);
         }
+        app.check_updates(&cc.egui_ctx);
         app.restart_pipeline();
         app
     }
@@ -1258,6 +1268,39 @@ impl App {
     }
 
     /// Запуск фоновой загрузки семантической модели (скачивает ~250 МБ при первом включении).
+    /// Запуск фоновой проверки обновлений (раз за вызов, не чаще).
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        if self.upd_rx.is_some() {
+            return;
+        }
+        self.upd_state = updater::UpdState::Checking;
+        let (tx, rx) = channel();
+        self.upd_rx = Some(rx);
+        updater::spawn_check(tx, ctx.clone());
+    }
+
+    /// Счётчик непрочитанных новостей для значка на вкладке.
+    fn unread_news(&self) -> usize {
+        self.news
+            .iter()
+            .filter(|n| !n.id.is_empty() && !self.cfg.news_seen.contains(&n.id))
+            .count()
+    }
+
+    /// Пометить все загруженные новости прочитанными.
+    fn mark_news_seen(&mut self) {
+        let mut changed = false;
+        for n in &self.news {
+            if !n.id.is_empty() && !self.cfg.news_seen.contains(&n.id) {
+                self.cfg.news_seen.push(n.id.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            save_config(&self.cfg);
+        }
+    }
+
     fn start_semantic(&mut self, ctx: &egui::Context) {
         if self.sem_rx.is_some() || self.sem_model.is_some() {
             return;
@@ -1437,6 +1480,32 @@ impl eframe::App for App {
             }
         }
         // ответ загрузчика семантической модели
+        if let Some(rx) = &self.upd_rx {
+            if let Ok(msg) = rx.try_recv() {
+                match msg {
+                    updater::UpdMsg::UpToDate => {
+                        self.upd_state = updater::UpdState::UpToDate;
+                        self.upd_rx = None;
+                    }
+                    updater::UpdMsg::Available { version, notes, url } => {
+                        self.upd_state = updater::UpdState::Available { version, notes, url };
+                        self.upd_rx = None;
+                    }
+                    updater::UpdMsg::Progress(p) => {
+                        self.upd_state = updater::UpdState::Downloading(Some(p));
+                    }
+                    updater::UpdMsg::Ready => {
+                        self.upd_state = updater::UpdState::Ready;
+                        self.upd_rx = None;
+                    }
+                    updater::UpdMsg::Failed(e) => {
+                        self.upd_state = updater::UpdState::Failed(e);
+                        self.upd_rx = None;
+                    }
+                }
+            }
+        }
+
         if let Some(rx) = &self.sem_rx {
             if let Ok(msg) = rx.try_recv() {
                 match msg {
@@ -1507,6 +1576,9 @@ impl eframe::App for App {
         }
 
         // ответ загрузки новостей
+        if self.show_news && !self.news.is_empty() && self.unread_news() > 0 {
+            self.mark_news_seen();
+        }
         if let Some(rx) = &self.news_rx {
             if let Ok(res) = rx.try_recv() {
                 match res {
@@ -1732,10 +1804,17 @@ impl eframe::App for App {
                 if ui.selectable_label(journal_active, "Журнал").clicked() {
                     self.show_journal();
                 }
-                if ui.selectable_label(self.show_news, "Новости").clicked() {
+                let unread = self.unread_news();
+                let news_label = if unread > 0 {
+                    format!("Новости ({unread})")
+                } else {
+                    "Новости".to_string()
+                };
+                if ui.selectable_label(self.show_news, news_label).clicked() {
                     self.show_journal();
                     self.show_news = true;
                     self.refresh_news(ctx);
+                    self.mark_news_seen();
                 }
                 if ui.selectable_label(self.show_settings, "Настройки").clicked() {
                     self.show_journal();
@@ -1859,6 +1938,14 @@ impl eframe::App for App {
                                 .small()
                                 .weak(),
                         );
+                        if let updater::UpdState::Available { version, .. } = &self.upd_state {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!("доступно обновление {version} — в настройках"))
+                                    .small()
+                                    .color(ui.visuals().hyperlink_color),
+                            );
+                        }
                         ui.add_space(18.0);
                         appearance::card(ui).inner_margin(24).show(ui, |ui| {
                             ui.set_width(430.0);
@@ -1878,12 +1965,22 @@ impl eframe::App for App {
                                         .args(["/c", "start", "", "https://resh-team.ru"])
                                         .spawn();
                                 }
-                                ui.add_space(6.0);
+                                ui.add_space(10.0);
                                 ui.label(
-                                    egui::RichText::new("Поддержать автора донатом — скоро")
+                                    egui::RichText::new("Программа бесплатна и развивается на энтузиазме.
+Если она экономит ваше время — можете угостить автора кофе:")
                                         .small()
                                         .weak(),
                                 );
+                                ui.add_space(4.0);
+                                if ui
+                                    .add(appearance::primary("☕ Угостить кофе — Boosty"))
+                                    .clicked()
+                                {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
+                                        .spawn();
+                                }
                             });
                         });
                         ui.add_space(18.0);
@@ -1925,6 +2022,81 @@ impl eframe::App for App {
                             ui.set_width(ui.available_width());
                             if self.cfg.theme.picker(ui) {
                                 save_config(&self.cfg);
+                            }
+                        });
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Обновления");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("текущая версия: {}", env!("CARGO_PKG_VERSION")))
+                                        .small()
+                                        .weak(),
+                                );
+                                match &self.upd_state {
+                                    updater::UpdState::Unknown | updater::UpdState::UpToDate => {
+                                        if ui.button("Проверить обновления").clicked() {
+                                            self.check_updates(ctx);
+                                        }
+                                        if self.upd_state == updater::UpdState::UpToDate {
+                                            ui.label(egui::RichText::new("у вас последняя версия").small());
+                                        }
+                                    }
+                                    updater::UpdState::Checking => {
+                                        ui.spinner();
+                                        ui.label(egui::RichText::new("проверяю…").small().weak());
+                                    }
+                                    updater::UpdState::Available { version, .. } => {
+                                        if ui
+                                            .add(appearance::primary(format!("Скачать обновление {version}")))
+                                            .clicked()
+                                        {
+                                            if let updater::UpdState::Available { url, .. } = &self.upd_state {
+                                                let url = url.clone();
+                                                self.upd_state = updater::UpdState::Downloading(None);
+                                                let (tx, rx) = channel();
+                                                self.upd_rx = Some(rx);
+                                                updater::spawn_download(url, tx, ctx.clone());
+                                            }
+                                        }
+                                    }
+                                    updater::UpdState::Downloading(pct) => {
+                                        ui.spinner();
+                                        let text = match pct {
+                                            Some(p) => format!("скачивание: {p}%"),
+                                            None => "скачивание…".to_string(),
+                                        };
+                                        ui.label(egui::RichText::new(text).small().weak());
+                                    }
+                                    updater::UpdState::Ready => {
+                                        if ui
+                                            .add(appearance::primary("Перезапустить и обновить"))
+                                            .clicked()
+                                        {
+                                            if let Err(e) = updater::install_and_restart() {
+                                                self.upd_state = updater::UpdState::Failed(e);
+                                            }
+                                        }
+                                        ui.label(egui::RichText::new("готово к установке").small());
+                                    }
+                                    updater::UpdState::Failed(e) => {
+                                        ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
+                                        if ui.button("Ещё раз").clicked() {
+                                            self.check_updates(ctx);
+                                        }
+                                    }
+                                }
+                            });
+                            if let updater::UpdState::Available { version, notes, .. } = &self.upd_state {
+                                ui.label(
+                                    egui::RichText::new(format!("доступна версия {version}"))
+                                        .small()
+                                        .strong(),
+                                );
+                                if !notes.is_empty() {
+                                    ui.label(egui::RichText::new(notes).small().weak());
+                                }
                             }
                         });
 
