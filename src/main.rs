@@ -254,6 +254,46 @@ fn palette_color(i: u8) -> egui::Color32 {
     egui::ecolor::Hsva::new(hue, 0.55, 0.74, 1.0).into()
 }
 
+/// Плавный переход между двумя цветами по каналам RGB.
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    egui::Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Ломаная сектора круга: центр + точки дуги от start до end (радианы, по часовой от -Y).
+fn pie_sector(center: egui::Pos2, r: f32, start: f32, end: f32) -> Vec<egui::Pos2> {
+    let mut pts = vec![center];
+    let steps = 8;
+    for i in 0..=steps {
+        let a = start + (end - start) * (i as f32 / steps as f32);
+        pts.push(center + egui::vec2(a.sin() * r, -a.cos() * r));
+    }
+    pts
+}
+
+/// Градиентная линия от цвета ca к цвету cb, прозрачность alpha на всей длине.
+fn gradient_line(
+    painter: &egui::Painter,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    ca: egui::Color32,
+    cb: egui::Color32,
+    width: f32,
+    alpha: u8,
+) {
+    const SEGS: usize = 12;
+    for i in 0..SEGS {
+        let t0 = i as f32 / SEGS as f32;
+        let t1 = (i + 1) as f32 / SEGS as f32;
+        let base = lerp_color(ca, cb, (t0 + t1) / 2.0);
+        let col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+        painter.line_segment(
+            [a.lerp(b, t0), a.lerp(b, t1)],
+            egui::Stroke::new(width, col),
+        );
+    }
+}
+
 /// Цвет метки: выбранный пользователем из палитры, иначе детерминированный оттенок из хэша строки.
 fn tag_color(tag: &str, colors: &std::collections::HashMap<String, u8>) -> egui::Color32 {
     if let Some(&i) = colors.get(tag) {
@@ -1277,10 +1317,17 @@ impl App {
             .map(|e| (e.id, e.ts, e.text.chars().take(80).collect()))
             .collect();
         let visible: std::collections::HashSet<u64> = nodes.iter().map(|n| n.0).collect();
-        let first_tag: std::collections::HashMap<u64, String> = self
+        // метки узла (до трёх — для секторной раскраски)
+        let node_tags: std::collections::HashMap<u64, Vec<String>> = self
             .entries
             .iter()
-            .filter_map(|e| e.tags.first().map(|t| (e.id, t.clone())))
+            .filter_map(|e| {
+                if e.tags.is_empty() {
+                    None
+                } else {
+                    Some((e.id, e.tags.iter().take(3).cloned().collect()))
+                }
+            })
             .collect();
         let tag_colors = self.cfg.tag_colors.clone();
         let edges: Vec<(u64, u64, f32, bool)> = self
@@ -1487,26 +1534,39 @@ impl App {
                 *deg.entry(b).or_insert(0) += 1;
             }
 
-            // рёбра: ручные — акцентные и толще
+            // рёбра: градиент от цвета одного узла к цвету другого; ручные — толще
             let edge_color = ui.visuals().widgets.noninteractive.fg_stroke.color;
             let accent = ui.visuals().hyperlink_color;
+            let isolate_col = edge_color.gamma_multiply(0.45);
+            let base_node_color = |id: &u64| -> egui::Color32 {
+                if let Some(tags) = node_tags.get(id) {
+                    if let Some(t0) = tags.first() {
+                        return tag_color(t0, &tag_colors);
+                    }
+                }
+                if deg.get(id).copied().unwrap_or(0) == 0 {
+                    isolate_col
+                } else {
+                    accent.gamma_multiply(0.75)
+                }
+            };
             for &(a, b, score, manual) in &edges {
                 if let (Some(&pa), Some(&pb)) = (self.graph_pos.get(&a), self.graph_pos.get(&b)) {
-                    let (col, w) = if manual {
-                        (accent, 2.6)
+                    let (alpha, w) = if manual {
+                        (235u8, 2.6)
                     } else {
-                        let alpha = (60.0 + score * 160.0).min(200.0) as u8;
-                        (
-                            egui::Color32::from_rgba_unmultiplied(
-                                edge_color.r(),
-                                edge_color.g(),
-                                edge_color.b(),
-                                alpha,
-                            ),
-                            0.8 + score * 2.2,
-                        )
+                        ((60.0 + score * 160.0).min(200.0) as u8, 0.8 + score * 2.2)
                     };
-                    painter.line_segment([to_screen(pa), to_screen(pb)], egui::Stroke::new(w, col));
+                    let (ca, cb) = (base_node_color(&a), base_node_color(&b));
+                    gradient_line(
+                        &painter,
+                        to_screen(pa),
+                        to_screen(pb),
+                        ca,
+                        cb,
+                        w,
+                        alpha,
+                    );
                 }
             }
 
@@ -1567,13 +1627,13 @@ impl App {
                 let hovered = node_resp.hovered();
                 let is_sel = selected == Some(*id);
                 let is_src = linking == Some(*id);
-                let tagged_col = first_tag.get(id).map(|t| tag_color(t, &tag_colors));
+                let tags = node_tags.get(id);
                 let color = if is_src {
                     egui::Color32::from_rgb(120, 220, 130)
                 } else if is_sel || hovered {
                     accent
-                } else if let Some(c) = tagged_col {
-                    c
+                } else if let Some(ts) = tags {
+                    tag_color(&ts[0], &tag_colors)
                 } else if d == 0 {
                     ui.visuals()
                         .widgets
@@ -1584,7 +1644,24 @@ impl App {
                 } else {
                     accent.gamma_multiply(0.75)
                 };
-                painter.circle_filled(center_px, radius, color);
+                let plain_state = is_src || is_sel || hovered;
+                if !plain_state && tags.map(|t| t.len()).unwrap_or(0) > 1 {
+                    // узел с несколькими метками — сектора цветов каждой метки
+                    let ts = tags.unwrap();
+                    let n = ts.len();
+                    let tau = std::f32::consts::TAU;
+                    for (i, t) in ts.iter().enumerate() {
+                        let start = i as f32 / n as f32 * tau;
+                        let end = (i + 1) as f32 / n as f32 * tau;
+                        painter.add(egui::Shape::convex_polygon(
+                            pie_sector(center_px, radius, start, end),
+                            tag_color(t, &tag_colors),
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                } else {
+                    painter.circle_filled(center_px, radius, color);
+                }
                 if is_sel || is_src {
                     painter.circle_stroke(center_px, radius + 3.0, egui::Stroke::new(2.0_f32, color));
                 }
