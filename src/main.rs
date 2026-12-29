@@ -254,6 +254,84 @@ fn palette_color(i: u8) -> egui::Color32 {
     egui::ecolor::Hsva::new(hue, 0.55, 0.74, 1.0).into()
 }
 
+/// Эмодзи на выбор для меток — одиночные кодпоинты без ZWJ-последовательностей.
+const TAG_EMOJIS: &[&str] = &[
+    "😀", "😊", "😎", "🤔", "👍", "❤", "⭐", "🔥", "💡", "🎯",
+    "📝", "💼", "🏠", "🛒", "🎮", "🎵", "📚", "⚽", "🐱", "🌸",
+];
+
+fn is_emoji_char(c: char) -> bool {
+    let u = c as u32;
+    u >= 0x1F000 || (0x2600..=0x27BF).contains(&u) || u == 0xFE0F || u == 0x200D
+}
+
+/// Убирает ведущие эмодзи и пробелы после них — чтобы заменить эмодзи-префикс метки.
+fn strip_leading_emoji(s: &str) -> &str {
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if is_emoji_char(c) {
+            rest = &rest[c.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    rest.trim_start()
+}
+
+/// Ставит эмодзи-префикс в начало строки (заменяя существующий); пустой эмодзи — снимает.
+fn set_tag_emoji(text: &mut String, emoji: &str) {
+    let body = strip_leading_emoji(text).to_string();
+    *text = if emoji.is_empty() {
+        body
+    } else {
+        format!("{emoji} {body}")
+    };
+}
+
+/// Ряд выбора эмодзи: клик ставит эмодзи в начало текста, «×» убирает.
+fn emoji_picker_row(ui: &mut egui::Ui, text: &mut String) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        ui.label(egui::RichText::new("эмодзи:").small().weak());
+        if ui.small_button("×").on_hover_text("без эмодзи").clicked() {
+            set_tag_emoji(text, "");
+        }
+        for em in TAG_EMOJIS {
+            if ui
+                .add(egui::Button::new(egui::RichText::new(*em)).corner_radius(5))
+                .clicked()
+            {
+                set_tag_emoji(text, em);
+            }
+        }
+    });
+}
+
+/// Центрирует ряд кнопок в диалоге: измеряет текст и отступает слева.
+fn centered_row(ui: &mut egui::Ui, texts: &[&str], add: impl FnOnce(&mut egui::Ui)) {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Button)
+        .cloned()
+        .unwrap_or_default();
+    let pad = ui.style().spacing.button_padding.x * 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    let mut w = gap * texts.len().saturating_sub(1) as f32;
+    for t in texts {
+        let tw = ui.fonts(|f| {
+            f.layout_no_wrap((*t).to_string(), font.clone(), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        w += tw + pad;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+        add(ui);
+    });
+}
+
 /// Контрастный цвет текста для чипа, залитого цветом метки.
 fn chip_text_color(bg: egui::Color32) -> egui::Color32 {
     let lum = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
@@ -637,6 +715,10 @@ struct App {
     tag_focus_pending: bool,
     tag_color_pick: u8,
     tag_delete_confirm: Option<String>,
+    /// редактирование метки в настройках: исходное имя, черновик нового, выбранный цвет
+    tag_edit: Option<String>,
+    tag_edit_input: String,
+    tag_edit_color: u8,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
@@ -997,6 +1079,9 @@ impl App {
             tag_focus_pending: false,
             tag_color_pick: 0,
             tag_delete_confirm: None,
+            tag_edit: None,
+            tag_edit_input: String::new(),
+            tag_edit_color: 0,
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
@@ -1079,7 +1164,7 @@ impl App {
             ui.separator();
             ui.label("Запись и все её связи исчезнут из журнала. Отменить удаление нельзя.");
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            centered_row(ui, &["Отмена", "Удалить навсегда"], |ui| {
                 cancel = ui.button("Отмена").clicked();
                 delete = ui.add(egui::Button::new(
                     egui::RichText::new("Удалить навсегда").color(egui::Color32::WHITE)
@@ -1183,6 +1268,7 @@ impl App {
                 ui.label(egui::RichText::new("Enter — добавить").small().weak());
             });
             ui.add_space(2.0);
+            emoji_picker_row(ui, &mut self.tag_input);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(egui::RichText::new("цвет новой метки:").small().weak());
@@ -1217,7 +1303,7 @@ impl App {
                     }
                 }
                 for t in &all_tags {
-                    if !q.is_empty() && !t.starts_with(&q) { continue; }
+                    if !q.is_empty() && !t.contains(&q) { continue; }
                     if !suggest.contains(t) {
                         suggest.push(t.clone());
                     }
@@ -1263,13 +1349,13 @@ impl App {
                 self.tag_focus_pending = true;
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let label = if norm_tag(&self.tag_input).is_empty() {
-                    "Готово".to_string()
-                } else {
-                    format!("Создать «{}» и закрыть", norm_tag(&self.tag_input))
-                };
-                if ui.button(label).clicked() {
+            let label = if norm_tag(&self.tag_input).is_empty() {
+                "Готово".to_string()
+            } else {
+                format!("Создать «{}» и закрыть", norm_tag(&self.tag_input))
+            };
+            centered_row(ui, &[&label], |ui| {
+                if ui.button(&label).clicked() {
                     close = true;
                 }
             });
@@ -1317,7 +1403,7 @@ impl App {
                 if n == 1 { "запись" } else if n < 5 { "записи" } else { "записей" }
             ));
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            centered_row(ui, &["Отмена", "Удалить метку"], |ui| {
                 no = ui.button("Отмена").clicked();
                 yes = ui.add(egui::Button::new(
                     egui::RichText::new("Удалить метку").color(egui::Color32::WHITE)
@@ -1342,6 +1428,98 @@ impl App {
         }
         if yes || no || modal.should_close() {
             self.tag_delete_confirm = None;
+            ctx.request_repaint();
+        }
+    }
+
+
+    /// Диалог редактирования метки из настроек: имя, эмодзи, цвет.
+    fn tag_edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some(orig) = self.tag_edit.clone() else { return };
+        if !tag_counts(&self.entries).iter().any(|(t, _)| t == &orig) {
+            self.tag_edit = None;
+            return;
+        }
+        let mut close = false;
+        let mut save = false;
+        let modal = egui::Modal::new("tag_edit".into()).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.heading("Изменить метку");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("название:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tag_edit_input).desired_width(230.0),
+                );
+            });
+            ui.add_space(4.0);
+            emoji_picker_row(ui, &mut self.tag_edit_input);
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(egui::RichText::new("цвет:").small().weak());
+                for i in 0..TAG_PALETTE_HUES.len() as u8 {
+                    let (rect, sw) = ui.allocate_exact_size(
+                        egui::vec2(20.0, 20.0),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().circle_filled(rect.center(), 7.0, palette_color(i));
+                    if self.tag_edit_color == i {
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            9.0,
+                            egui::Stroke::new(1.8, ui.visuals().text_color()),
+                        );
+                    }
+                    if sw.clicked() {
+                        self.tag_edit_color = i;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let preview = norm_tag(&self.tag_edit_input);
+            if !preview.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.weak("так будет выглядеть:");
+                    ui.add(tag_chip(&preview, palette_color(self.tag_edit_color), 13.0));
+                });
+            }
+            ui.add_space(8.0);
+            centered_row(ui, &["Отмена", "Сохранить"], |ui| {
+                close = ui.button("Отмена").clicked();
+                if ui.add(appearance::primary("Сохранить")).clicked() {
+                    save = true;
+                }
+            });
+        });
+        if save {
+            let new = norm_tag(&self.tag_edit_input);
+            if !new.is_empty() {
+                for e in &mut self.entries {
+                    if e.tags.contains(&orig) {
+                        e.tags.retain(|t| t != &orig);
+                        if !e.tags.contains(&new) {
+                            e.tags.push(new.clone());
+                        }
+                        self.journal_dirty = true;
+                    }
+                }
+                self.cfg.tag_colors.remove(&orig);
+                self.cfg.tag_colors.insert(new.clone(), self.tag_edit_color);
+                save_config(&self.cfg);
+                if self.tag_filter == TagFilter::Tag(orig.clone()) {
+                    self.tag_filter = TagFilter::Tag(new.clone());
+                }
+                if self.graph_scope == TagFilter::Tag(orig.clone()) {
+                    self.graph_scope = TagFilter::Tag(new.clone());
+                }
+                self.graph_pos_cache.remove(&TagFilter::Tag(orig.clone()).label());
+                self.graph_pos_cache.remove(&TagFilter::Tag(new).label());
+            }
+            close = true;
+        }
+        if close || modal.should_close() {
+            self.tag_edit = None;
             ctx.request_repaint();
         }
     }
@@ -3210,6 +3388,11 @@ impl eframe::App for App {
                                                     if ui.small_button("Удалить").clicked() {
                                                         self.tag_delete_confirm = Some(t.clone());
                                                     }
+                                                    if ui.small_button("Изменить").clicked() {
+                                                        self.tag_edit_input = t.clone();
+                                                        self.tag_edit_color = self.cfg.tag_colors.get(&t).copied().unwrap_or(0);
+                                                        self.tag_edit = Some(t.clone());
+                                                    }
                                                 });
                                             });
                                         }
@@ -3331,6 +3514,7 @@ impl eframe::App for App {
                     });
                 });
             self.tag_delete_dialog(ctx);
+            self.tag_edit_dialog(ctx);
             return;
         }
 
@@ -3620,7 +3804,7 @@ impl eframe::App for App {
                                                     ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
                                                     for t in &all_tags {
                                                         if e.tags.contains(t) { continue; }
-                                                        if !q.is_empty() && !t.starts_with(&q) { continue; }
+                                                        if !q.is_empty() && !t.contains(&q) { continue; }
                                                         if matched >= 8 { break; }
                                                         let c = tag_color(t, &tag_colors);
                                                         if ui
@@ -3819,6 +4003,7 @@ impl eframe::App for App {
         self.delete_dialog(ctx);
         self.tag_dialog(ctx);
         self.tag_delete_dialog(ctx);
+        self.tag_edit_dialog(ctx);
     }
 }
 

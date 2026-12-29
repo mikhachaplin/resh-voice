@@ -48,6 +48,24 @@ pub fn install(ctx: &egui::Context) {
             .get_mut(&FontFamily::Proportional)
             .unwrap()
             .insert(0, "Segoe".into());
+        // фолбэки: эмодзи и символы — без них в Segoe UI этих глифов нет, рисуются квадраты
+        for (name, path) in [
+            ("SegoeEmoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+            ("SegoeSym", r"C:\Windows\Fonts\seguisym.ttf"),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.into(), egui::FontData::from_owned(bytes).into());
+                for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                    fonts
+                        .families
+                        .get_mut(&fam)
+                        .unwrap()
+                        .push(name.into());
+                }
+            }
+        }
         ctx.set_fonts(fonts);
     }
     for theme in [Theme::Dark, Theme::Light] {
