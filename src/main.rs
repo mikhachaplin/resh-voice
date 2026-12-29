@@ -847,6 +847,8 @@ struct App {
     embeddings_shared: std::sync::Arc<std::sync::Mutex<semantic::Embeddings>>,
     upd_state: updater::UpdState,
     upd_rx: Option<Receiver<updater::UpdMsg>>,
+    /// показывать всплывающее уведомление о новой версии (только если обновление есть)
+    upd_notify: bool,
 }
 
 pub fn beep(ok: bool) {
@@ -1251,6 +1253,7 @@ impl App {
             embeddings_shared: std::sync::Arc::new(std::sync::Mutex::new(semantic::load_embeddings())),
             upd_state: updater::UpdState::Unknown,
             upd_rx: None,
+            upd_notify: false,
             recording: false,
             rec_level: 0.0,
             cfg,
@@ -1660,6 +1663,114 @@ impl App {
 
     /// Правая панель связей поверх журнала: список связанных записей с поиском,
     /// просмотр записей с «проваливанием» по цепочке связей.
+    /// Всплывающее уведомление о новой версии при запуске.
+    /// Появляется только когда обновление реально есть; при отсутствии связи
+    /// или если версия последняя — тишина.
+    fn update_notify_ui(&mut self, ctx: &egui::Context) {
+        if !self.upd_notify || self.locked || self.show_pin_setup {
+            return;
+        }
+        let show = matches!(
+            self.upd_state,
+            updater::UpdState::Available { .. }
+                | updater::UpdState::Downloading(_)
+                | updater::UpdState::Ready
+                | updater::UpdState::Failed(_)
+        );
+        if !show {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Обновление Resh Voice")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                match &self.upd_state {
+                    updater::UpdState::Available { version, notes, .. } => {
+                        ui.label(
+                            egui::RichText::new(format!("Доступна версия {version}"))
+                                .size(17.0)
+                                .strong(),
+                        );
+                        if !notes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.weak(notes);
+                        }
+                        ui.add_space(10.0);
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal(|ui| {
+                                let w = ui.spacing().interact_size.x;
+                                let total = w * 2.0 + 8.0;
+                                let pad = (ui.available_width() - total).max(0.0) / 2.0;
+                                ui.add_space(pad);
+                                if ui.button("Позже").clicked() {
+                                    self.upd_notify = false;
+                                }
+                                if ui.add(appearance::primary("Скачать обновление")).clicked() {
+                                    if let updater::UpdState::Available { url, .. } = &self.upd_state {
+                                        let url = url.clone();
+                                        self.upd_state = updater::UpdState::Downloading(None);
+                                        let (tx, rx) = channel();
+                                        self.upd_rx = Some(rx);
+                                        updater::spawn_download(url, tx, ctx.clone());
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    updater::UpdState::Downloading(pct) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let text = match pct {
+                                Some(p) => format!("Скачивание: {p}%"),
+                                None => "Скачивание…".to_string(),
+                            };
+                            ui.label(text);
+                        });
+                    }
+                    updater::UpdState::Ready => {
+                        ui.label("Обновление скачано и готово к установке.");
+                        ui.add_space(10.0);
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal(|ui| {
+                                let w = ui.spacing().interact_size.x;
+                                let total = w * 2.0 + 8.0;
+                                let pad = (ui.available_width() - total).max(0.0) / 2.0;
+                                ui.add_space(pad);
+                                if ui.button("Позже").clicked() {
+                                    self.upd_notify = false;
+                                }
+                                if ui.add(appearance::primary("Перезапустить и обновить")).clicked() {
+                                    if let Err(e) = updater::install_and_restart() {
+                                        self.upd_state = updater::UpdState::Failed(e);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    updater::UpdState::Failed(e) => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 90, 90),
+                            format!("Не удалось скачать: {e}"),
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            if ui.button("Закрыть").clicked() {
+                                self.upd_notify = false;
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            });
+        if !open {
+            self.upd_notify = false;
+        }
+    }
+
     /// Держит глобальный слушатель хоткея блокировки в соответствии с конфигом:
     /// работает только когда установлен PIN, перезапускается при смене сочетания.
     fn ensure_lock_listener(&mut self) {
@@ -2866,6 +2977,7 @@ impl eframe::App for App {
                     updater::UpdMsg::Available { version, notes, url } => {
                         self.upd_state = updater::UpdState::Available { version, notes, url };
                         self.upd_rx = None;
+                        self.upd_notify = true;
                     }
                     updater::UpdMsg::Progress(p) => {
                         self.upd_state = updater::UpdState::Downloading(Some(p));
@@ -3134,6 +3246,7 @@ impl eframe::App for App {
 
         // ---------- экран блокировки ----------
         self.capture_dialog(ctx);
+        self.update_notify_ui(ctx);
         if self.locked {
             appearance::access(ctx, 330., |ui| {
                 ui.heading("Журнал заблокирован");
@@ -3257,6 +3370,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("Новости");
+                        ui.weak("— здесь разработчик программы рассказывает об обновлениях и планах");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let refreshing = self.news_rx.is_some();
                             if ui
