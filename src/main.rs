@@ -2398,6 +2398,8 @@ impl eframe::App for App {
                     self.rec_level = self.rec_level * 0.55 + v * 0.45;
                 }
                 PipeMsg::Status(s) => {
+                    // страховка: токен не должен попадать ни в UI, ни в лог
+                    let s = telegram::scrub_token(&self.cfg.telegram_token, &s);
                     log_line(&format!("status: {s}"));
                     self.status = s;
                 }

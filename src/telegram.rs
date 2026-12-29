@@ -196,6 +196,15 @@ impl TelegramBot {
 
 use std::io::Read;
 
+/// Токен никогда не должен попадать в UI или логи — вырезаем его из текстов ошибок
+/// (ureq включает полный URL с токеном в сообщения об ошибках транспорта/HTTP).
+pub fn scrub_token(token: &str, msg: &str) -> String {
+    if token.len() < 8 {
+        return msg.to_string();
+    }
+    msg.replace(token, "•••")
+}
+
 /// Background worker: polls telegram, sends events to the app through a channel.
 pub fn run_worker(
     token: String,
@@ -246,7 +255,7 @@ pub fn run_worker(
                                     let _ = tx.send(BotEvent::Voice { bytes, duration: v.duration, ts: msg.date, from, chat_id, user_id });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BotEvent::Error(format!("скачивание: {e}")));
+                                    let _ = tx.send(BotEvent::Error(scrub_token(&token, &format!("скачивание: {e}"))));
                                 }
                             }
                         } else if let Some(t) = msg.text {
@@ -258,7 +267,7 @@ pub fn run_worker(
             Err(e) => {
                 backoff = (backoff + 1).min(6);
                 if backoff >= 2 {
-                    let _ = tx.send(BotEvent::Error(format!("polling: {e}")));
+                    let _ = tx.send(BotEvent::Error(scrub_token(&token, &format!("polling: {e}"))));
                 }
                 std::thread::sleep(Duration::from_secs(2u64.pow(backoff.min(5) as u32)));
             }
@@ -273,7 +282,7 @@ pub fn check_token(token: &str) -> Result<String, String> {
         .agent
         .get(&bot.api("getMe"))
         .call()
-        .map_err(|e| format!("нет связи с telegram: {e}"))?;
+        .map_err(|e| scrub_token(token, &format!("нет связи с telegram: {e}")))?;
     let json: serde_json::Value = resp
         .into_json()
         .map_err(|e| format!("ответ не json: {e}"))?;
