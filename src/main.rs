@@ -459,6 +459,54 @@ impl TagFilter {
     }
 }
 
+/// Правая выезжающая панель связей: список связанных записей и просмотр записей внутри неё.
+struct LinkPanel {
+    /// запись журнала, чьи связи показаны исходным списком
+    root: u64,
+    /// стек «проваливания»: последний id — открытая сейчас запись; пусто — режим списка
+    history: Vec<u64>,
+    search: String,
+}
+
+/// Дата записи коротко для карточек и превью.
+fn fmt_entry_date(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+type PanelInfo = std::collections::HashMap<u64, (i64, String, String, Vec<String>, u32)>;
+
+/// Карточка связанной записи в правой панели: клик проваливается внутрь записи.
+fn push_card(ui: &mut egui::Ui, info: &PanelInfo, base: u64, id: u64, score: f32, push: &mut Option<u64>) {
+    let Some((ts, text, _, _, _)) = info.get(&id) else { return };
+    let inner = egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(fmt_entry_date(*ts)).size(13.5).strong());
+            ui.weak(format!("{:.0}%", score * 100.));
+        });
+        let mut chars = text.trim().chars();
+        let mut snip: String = chars.by_ref().take(160).collect();
+        if chars.next().is_some() {
+            snip.push('…');
+        }
+        ui.add(egui::Label::new(egui::RichText::new(snip).size(14.5)).wrap());
+    });
+    let click = ui.interact(
+        inner.response.rect,
+        ui.id().with(("linkcard", base, id)),
+        egui::Sense::click(),
+    );
+    if click.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if click.clicked() {
+        *push = Some(id);
+    }
+    ui.add_space(4.0);
+}
+
 fn tag_counts(entries: &[Entry]) -> Vec<(String, usize)> {
     let mut m: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in entries {
@@ -742,6 +790,7 @@ struct App {
     tag_edit: Option<String>,
     tag_edit_input: String,
     tag_edit_color: u8,
+    link_panel: Option<LinkPanel>,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
@@ -1105,6 +1154,7 @@ impl App {
             tag_edit: None,
             tag_edit_input: String::new(),
             tag_edit_color: 0,
+            link_panel: None,
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
@@ -1288,7 +1338,6 @@ impl App {
                         add = Some(t);
                     }
                 }
-                ui.label(egui::RichText::new("Enter — добавить").small().weak());
             });
             ui.add_space(2.0);
             emoji_picker_row(ui, &mut self.tag_input);
@@ -1349,9 +1398,6 @@ impl App {
                         add = Some(t);
                     }
                     shown += 1;
-                }
-                if shown == 0 && !q.is_empty() {
-                    ui.weak(format!("Enter — создать «{q}»"));
                 }
             });
             if let Some(t) = add {
@@ -1543,6 +1589,164 @@ impl App {
         }
         if close || modal.should_close() {
             self.tag_edit = None;
+            ctx.request_repaint();
+        }
+    }
+
+    /// Правая панель связей поверх журнала: список связанных записей с поиском,
+    /// просмотр записей с «проваливанием» по цепочке связей.
+    fn link_panel_ui(&mut self, ctx: &egui::Context) {
+        if self.link_panel.is_none() {
+            return;
+        }
+        let links: Vec<(u64, u64, f32)> = self
+            .merged_links
+            .iter()
+            .map(|&(a, b, sc, _)| (a, b, sc))
+            .collect();
+        let (root, history) = {
+            let p = self.link_panel.as_ref().unwrap();
+            (p.root, p.history.clone())
+        };
+        // записи, которые понадобятся: исходная, стек просмотра и все их соседи
+        let mut ids: std::collections::HashSet<u64> = std::iter::once(root)
+            .chain(history.iter().copied())
+            .collect();
+        for base in std::iter::once(root).chain(history.iter().copied()) {
+            for (id, _) in linker::links_of(&links, base) {
+                ids.insert(id);
+            }
+        }
+        // id → (ts, текст, источник, метки, длительность)
+        let mut info: std::collections::HashMap<u64, (i64, String, String, Vec<String>, u32)> =
+            std::collections::HashMap::new();
+        for e in &self.entries {
+            if ids.contains(&e.id) {
+                info.insert(
+                    e.id,
+                    (e.ts, e.text.clone(), e.from.clone(), e.tags.clone(), e.duration),
+                );
+            }
+        }
+        if !info.contains_key(&root) {
+            // запись удалили, пока панель была открыта
+            self.link_panel = None;
+            return;
+        }
+        let tag_colors = self.cfg.tag_colors.clone();
+
+        let mut search = self.link_panel.as_ref().unwrap().search.clone();
+        let mut push: Option<u64> = None;
+        let mut pop = false;
+        let mut close = false;
+
+        let screen = ctx.screen_rect();
+        let width = 400.0f32.min(screen.width() - 40.0);
+        egui::Area::new("link_panel".into())
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(screen.max.x - width - 6.0, 6.0))
+            .show(ctx, |ui| {
+                egui::Frame::window(&ui.style()).show(ui, |ui| {
+                    ui.set_width(width - 24.0);
+                    ui.set_height((screen.height() - 30.0).max(200.0));
+                    // шапка: назад / заголовок / закрыть
+                    ui.horizontal(|ui| {
+                        if !history.is_empty() && ui.small_button("← назад").clicked() {
+                            pop = true;
+                        }
+                        ui.heading("Связи записи");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("закрыть панель").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if let Some(&cur) = history.last() {
+                            // режим просмотра записи
+                            if let Some((ts, text, from, tags, dur)) = info.get(&cur) {
+                                ui.weak(format!("{} · {} · {} с", fmt_entry_date(*ts), from, dur));
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).size(16.)).wrap(),
+                                );
+                                if !tags.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for t in tags {
+                                            ui.add(tag_chip(
+                                                t.clone(),
+                                                tag_color(t, &tag_colors),
+                                                12.5,
+                                            ));
+                                        }
+                                    });
+                                }
+                                let mut rel = linker::links_of(&links, cur);
+                                rel.retain(|(id, _)| info.contains_key(id));
+                                if !rel.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.weak(format!("Связи · {}", rel.len()));
+                                    ui.add_space(4.0);
+                                    for (id, score) in rel {
+                                        push_card(ui, &info, cur, id, score, &mut push);
+                                    }
+                                }
+                            }
+                        } else {
+                            // режим списка связей исходной записи
+                            ui.add(
+                                egui::TextEdit::singleline(&mut search)
+                                    .desired_width(ui.available_width())
+                                    .hint_text("поиск по связанным записям…"),
+                            );
+                            ui.add_space(6.0);
+                            let mut rel = linker::links_of(&links, root);
+                            rel.retain(|(id, _)| info.contains_key(id));
+                            let q = search.trim().to_lowercase();
+                            let mut shown = 0;
+                            for (id, score) in rel {
+                                if !q.is_empty() {
+                                    if let Some((_, text, _, _, _)) = info.get(&id) {
+                                        if !text.to_lowercase().contains(&q) {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                push_card(ui, &info, root, id, score, &mut push);
+                                shown += 1;
+                            }
+                            if shown == 0 {
+                                let msg = if q.is_empty() {
+                                    "связей нет".to_string()
+                                } else {
+                                    format!("по «{q}» ничего не найдено")
+                                };
+                                ui.weak(msg);
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Esc закрывает панель целиком
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if let Some(p) = self.link_panel.as_mut() {
+            p.search = search;
+            if let Some(id) = push {
+                p.history.push(id);
+            }
+            if pop {
+                p.history.pop();
+            }
+        }
+        if close {
+            self.link_panel = None;
             ctx.request_repaint();
         }
     }
@@ -3677,6 +3881,7 @@ impl eframe::App for App {
                     .collect();
                 let scroll_target = self.scroll_to;
                 let mut jump_to: Option<u64> = None;
+                let mut panel_open: Option<(u64, Option<u64>)> = None;
                 let mut scrolled = false;
                 let tag_filter = self.tag_filter.clone();
                 let all_tags: Vec<String> =
@@ -3802,23 +4007,20 @@ impl eframe::App for App {
                                     let mut related = linker::links_of(&links, e.id);
                                     related.retain(|(id, _)| summaries.contains_key(id));
                                     if !related.is_empty() && !e.editing {
-                                        let expanded = self.expanded_links.contains(&e.id);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(12., 3.);
                                             ui.spacing_mut().interact_size.y = 20.;
                                             ui.weak(format!("Связи · {}", related.len()));
-                                            for &(other, score) in related.iter().take(if expanded { related.len() } else { 2 }) {
+                                            for &(other, score) in related.iter().take(2) {
                                                 let (date, title) = &summaries[&other];
                                                 let label = if title.is_empty() { date } else { title };
                                                 let link = ui.link(egui::RichText::new(label).size(14.));
-                                                if link.clicked() { jump_to = Some(other); }
-                                                if link.hovered() { preview = Some((link, other, score)); }
+                                                if link.clicked() { panel_open = Some((e.id, Some(other))); }
+                                                if link.hovered() { preview = Some((other, score)); }
                                             }
                                             if related.len() > 2 {
-                                                if expanded {
-                                                    if ui.link("Свернуть").clicked() { self.expanded_links.remove(&e.id); }
-                                                } else if ui.link(format!("Ещё {}", related.len() - 2)).clicked() {
-                                                    self.expanded_links.insert(e.id);
+                                                if ui.link(format!("Ещё {}", related.len() - 2)).clicked() {
+                                                    panel_open = Some((e.id, None));
                                                 }
                                             }
                                         });
@@ -3877,6 +4079,13 @@ impl eframe::App for App {
                     self.scroll_to = Some(target);
                     self.filter.clear();
                 }
+                if let Some((root, drill)) = panel_open {
+                    self.link_panel = Some(LinkPanel {
+                        root,
+                        history: drill.into_iter().collect(),
+                        search: String::new(),
+                    });
+                }
                 if let Some(text) = copy_req {
                     let _ = paste::copy_only(&text);
                     self.paste_log = "скопировано в буфер".into();
@@ -3919,16 +4128,26 @@ impl eframe::App for App {
                 if let Some(f) = tag_filter_jump {
                     self.tag_filter = f;
                 }
-                if let Some((response, id, score)) = preview {
+                // мгновенное превью связанной записи — без задержки, как в графе
+                if let Some((id, score)) = preview {
                     if let Some(note) = self.entries.iter().find(|e| e.id == id) {
-                        response.on_hover_ui(|ui| {
-                            ui.set_max_width(440.);
-                            ui.weak(format!("{}  ·  {:.0}%", summaries[&id].0, score * 100.));
+                        if let Some(ptr) = ui.input(|i| i.pointer.latest_pos()) {
+                            let head = format!("{}  ·  {:.0}%", summaries[&id].0, score * 100.);
                             let mut chars = note.text.chars();
                             let mut text: String = chars.by_ref().take(600).collect();
                             if chars.next().is_some() { text.push('…'); }
-                            ui.add(egui::Label::new(egui::RichText::new(text).size(17.)).wrap());
-                        });
+                            egui::Area::new("link_hover_tip".into())
+                                .order(egui::Order::Foreground)
+                                .fixed_pos(ptr + egui::vec2(14.0, 14.0))
+                                .interactable(false)
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                        ui.set_max_width(440.);
+                                        ui.weak(head);
+                                        ui.add(egui::Label::new(egui::RichText::new(text).size(17.)).wrap());
+                                    });
+                                });
+                        }
                     }
                 }
                 if confirm_id.is_some() { self.confirm_delete = confirm_id; }
@@ -3937,6 +4156,7 @@ impl eframe::App for App {
         self.tag_dialog(ctx);
         self.tag_delete_dialog(ctx);
         self.tag_edit_dialog(ctx);
+        self.link_panel_ui(ctx);
     }
 }
 
