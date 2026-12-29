@@ -288,20 +288,43 @@ fn set_tag_emoji(text: &mut String, emoji: &str) {
     };
 }
 
+/// Ведущий эмодзи-префикс строки (пусто, если его нет).
+fn leading_emoji(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if is_emoji_char(c) {
+            out.push(c);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Ряд выбора эмодзи: клик ставит эмодзи в начало текста, «×» убирает.
+/// Текущий выбор подсвечен: выбранный эмодзи или ×, если эмодзи нет.
 fn emoji_picker_row(ui: &mut egui::Ui, text: &mut String) {
+    let current = leading_emoji(text);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
         ui.label(egui::RichText::new("эмодзи:").small().weak());
-        if ui.small_button("×").on_hover_text("без эмодзи").clicked() {
+        let hl = egui::Stroke::new(1.8, ui.visuals().hyperlink_color);
+        let none_btn = egui::Button::new(egui::RichText::new("×")).corner_radius(5);
+        let none_btn = if current.is_empty() { none_btn.stroke(hl) } else { none_btn };
+        if ui.add(none_btn).on_hover_text("без эмодзи").clicked() {
             set_tag_emoji(text, "");
         }
         for em in TAG_EMOJIS {
-            if ui
-                .add(egui::Button::new(egui::RichText::new(*em)).corner_radius(5))
-                .clicked()
-            {
-                set_tag_emoji(text, em);
+            let mut btn = egui::Button::new(egui::RichText::new(*em)).corner_radius(5);
+            if current == *em {
+                btn = btn.stroke(hl);
+            }
+            if ui.add(btn).clicked() {
+                if current == *em {
+                    set_tag_emoji(text, ""); // повторный клик снимает выбор
+                } else {
+                    set_tag_emoji(text, em);
+                }
             }
         }
     });
@@ -1250,7 +1273,7 @@ impl App {
             ui.horizontal(|ui| {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.tag_input)
-                        .desired_width(190.0)
+                        .desired_width(285.0)
                         .hint_text("новая или существующая метка…"),
                 );
                 if self.tag_focus_pending {
@@ -3661,11 +3684,6 @@ impl eframe::App for App {
                 let quick_tags = recent_tags(&self.entries, 3);
                 let tag_colors = self.cfg.tag_colors.clone();
                 let now_ts = chrono::Local::now().timestamp();
-                let pick_for = self.tag_pick_for;
-                let mut pick_input = std::mem::take(&mut self.tag_input);
-                let mut focus_pending = self.tag_focus_pending;
-                let mut pick_open: Option<u64> = None;
-                let mut pick_close = false;
                 let mut create_open: Option<u64> = None;
                 let mut fav_toggles: Vec<u64> = Vec::new();
                 let mut tag_adds: Vec<(u64, String)> = Vec::new();
@@ -3777,82 +3795,9 @@ impl eframe::App for App {
                                                 .corner_radius(9),
                                             );
                                             if plus.clicked() {
-                                                if pick_for == Some(e.id) {
-                                                    pick_close = true;
-                                                } else {
-                                                    pick_open = Some(e.id);
-                                                }
+                                                create_open = Some(e.id);
                                             }
                                         });
-                                        // выпадающий список: поиск по существующим меткам + создание новой
-                                        if pick_for == Some(e.id) {
-                                            ui.add_space(3.0);
-                                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                                ui.set_max_width(340.0);
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut pick_input)
-                                                        .desired_width(180.0)
-                                                        .hint_text("поиск метки…"),
-                                                );
-                                                if focus_pending {
-                                                    resp.request_focus();
-                                                    focus_pending = false;
-                                                }
-                                                let q = norm_tag(&pick_input);
-                                                let mut matched = 0;
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
-                                                    for t in &all_tags {
-                                                        if e.tags.contains(t) { continue; }
-                                                        if !q.is_empty() && !t.contains(&q) { continue; }
-                                                        if matched >= 8 { break; }
-                                                        let c = tag_color(t, &tag_colors);
-                                                        if ui
-                                                            .add(tag_chip(t.clone(), c, 12.5))
-                                                            .on_hover_text("привязать метку к записи")
-                                                            .clicked()
-                                                        {
-                                                            tag_adds.push((e.id, t.clone()));
-                                                            pick_close = true;
-                                                        }
-                                                        matched += 1;
-                                                    }
-                                                });
-                                                if matched == 0 && q.is_empty() {
-                                                    ui.weak("все метки уже на этой записи");
-                                                }
-                                                let create_label = if q.is_empty() {
-                                                    "+ новая метка…".to_string()
-                                                } else {
-                                                    format!("+ создать «{q}»")
-                                                };
-                                                if ui
-                                                    .add(egui::Button::new(
-                                                        egui::RichText::new(create_label).size(12.5),
-                                                    ).corner_radius(9))
-                                                    .on_hover_text("диалог создания новой метки с выбором цвета")
-                                                    .clicked()
-                                                {
-                                                    create_open = Some(e.id);
-                                                }
-                                                let enter = resp.lost_focus()
-                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                if enter && !q.is_empty() {
-                                                    let exact = all_tags.iter().find(|t| *t == &q).cloned();
-                                                    match exact {
-                                                        Some(t) if !e.tags.contains(&t) => {
-                                                            tag_adds.push((e.id, t));
-                                                            pick_close = true;
-                                                        }
-                                                        Some(_) => { pick_close = true; }
-                                                        None => { create_open = Some(e.id); }
-                                                    }
-                                                }
-                                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                                    pick_close = true;
-                                                }
-                                            });
-                                        }
                                     }
                                     let mut related = linker::links_of(&links, e.id);
                                     related.retain(|(id, _)| summaries.contains_key(id));
@@ -3965,18 +3910,6 @@ impl eframe::App for App {
                 if tags_changed {
                     self.journal_dirty = true;
                     ctx.request_repaint();
-                }
-                // состояние выпадающего списка и диалога создания
-                self.tag_input = pick_input;
-                self.tag_focus_pending = focus_pending;
-                if let Some(id) = pick_open {
-                    self.tag_pick_for = Some(id);
-                    self.tag_input.clear();
-                    self.tag_focus_pending = true;
-                }
-                if pick_close {
-                    self.tag_pick_for = None;
-                    self.tag_input.clear();
                 }
                 if let Some(id) = create_open {
                     self.tag_input_for = Some(id);
