@@ -254,6 +254,27 @@ fn palette_color(i: u8) -> egui::Color32 {
     egui::ecolor::Hsva::new(hue, 0.55, 0.74, 1.0).into()
 }
 
+/// Контрастный цвет текста для чипа, залитого цветом метки.
+fn chip_text_color(bg: egui::Color32) -> egui::Color32 {
+    let lum = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+    if lum > 150.0 {
+        egui::Color32::from_rgb(35, 35, 40)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+/// Чип метки: заливка цветом, контрастный текст — читается на любом фоне.
+fn tag_chip(text: impl Into<String>, color: egui::Color32, size: f32) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.into())
+            .size(size)
+            .color(chip_text_color(color)),
+    )
+    .fill(color)
+    .corner_radius(9)
+}
+
 /// Плавный переход между двумя цветами по каналам RGB.
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
@@ -1122,9 +1143,7 @@ impl App {
                     for tag in e.tags.clone() {
                         let c = tag_color(&tag, &tag_colors);
                         if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new(format!("{tag}  ×")).color(c),
-                            ).corner_radius(9))
+                            .add(tag_chip(format!("{tag}  ×"), c, 13.0))
                             .on_hover_text("отвязать метку от записи")
                             .clicked()
                         {
@@ -1215,7 +1234,7 @@ impl App {
                     if cur.contains(&t) { continue; }
                     let c = tag_color(&t, &tag_colors);
                     if ui
-                        .add(egui::Button::new(egui::RichText::new(&t).color(c)).corner_radius(9))
+                        .add(tag_chip(t.clone(), c, 13.0))
                         .clicked()
                     {
                         add = Some(t);
@@ -2730,7 +2749,23 @@ impl eframe::App for App {
                                         .weak(),
                                     );
                                     ui.add_space(10.0);
+                                    // horizontal внутри vertical_centered растягивается на всю ширину,
+                                    // поэтому центрируем ряд кнопок вручную: измеряем текст и добавляем отступ слева
+                                    let font = egui::FontId::default();
+                                    let measure = |txt: &str| {
+                                        ui.fonts(|f| {
+                                            f.layout_no_wrap(txt.to_string(), font.clone(), egui::Color32::WHITE)
+                                                .size()
+                                                .x
+                                        })
+                                    };
+                                    let pad = ui.style().spacing.button_padding.x * 2.0;
+                                    let gap = ui.spacing().item_spacing.x;
+                                    let w = measure("☕ Угостить кофе — Boosty") + pad
+                                        + measure("Сайт — resh-team.ru") + pad
+                                        + gap;
                                     ui.horizontal(|ui| {
+                                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                                         if ui.add(appearance::primary("☕ Угостить кофе — Boosty")).clicked() {
                                             let _ = std::process::Command::new("cmd")
                                                 .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
@@ -3169,7 +3204,7 @@ impl eframe::App for App {
                                         for (t, n) in counts {
                                             ui.horizontal(|ui| {
                                                 let c = tag_color(&t, &tag_colors);
-                                                ui.label(egui::RichText::new(&t).color(c));
+                                                ui.add(tag_chip(&t, c, 12.5));
                                                 ui.weak(format!("— {n} {}", if n == 1 { "запись" } else if n < 5 { "записи" } else { "записей" }));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if ui.small_button("Удалить").clicked() {
@@ -3384,13 +3419,22 @@ impl eframe::App for App {
                                 text = format!("{text} {n}");
                             }
                             let on = active == f;
-                            let mut rt = egui::RichText::new(text).size(13.5);
+                            let mut btn = if let TagFilter::Tag(t) = &f {
+                                // метки всегда залиты своим цветом; активная — с контрастной обводкой
+                                tag_chip(text, tag_color(t, &self.cfg.tag_colors), 13.5).corner_radius(10)
+                            } else {
+                                let mut rt = egui::RichText::new(text).size(13.5);
+                                if on {
+                                    rt = rt.color(egui::Color32::WHITE);
+                                }
+                                let mut b = egui::Button::new(rt).corner_radius(10);
+                                if on {
+                                    b = b.fill(ui.visuals().hyperlink_color);
+                                }
+                                b
+                            };
                             if on {
-                                rt = rt.color(egui::Color32::WHITE);
-                            }
-                            let mut btn = egui::Button::new(rt).corner_radius(10);
-                            if on {
-                                btn = btn.fill(ui.visuals().hyperlink_color);
+                                btn = btn.stroke(egui::Stroke::new(1.8, ui.visuals().text_color()));
                             }
                             if ui.add(btn).clicked() {
                                 self.tag_filter =
@@ -3533,13 +3577,7 @@ impl eframe::App for App {
                                             ui.spacing_mut().interact_size.y = 20.;
                                             for tag in e.tags.clone() {
                                                 let c = tag_color(&tag, &tag_colors);
-                                                let chip = ui.add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new(&tag).size(12.5).color(c),
-                                                    )
-                                                    .corner_radius(9)
-                                                    .frame(true),
-                                                );
+                                                let chip = ui.add(tag_chip(&tag, c, 12.5));
                                                 if chip.clicked() {
                                                     tag_filter_jump = Some(TagFilter::Tag(tag.clone()));
                                                 }
@@ -3586,9 +3624,7 @@ impl eframe::App for App {
                                                         if matched >= 8 { break; }
                                                         let c = tag_color(t, &tag_colors);
                                                         if ui
-                                                            .add(egui::Button::new(
-                                                                egui::RichText::new(t).size(12.5).color(c),
-                                                            ).corner_radius(9))
+                                                            .add(tag_chip(t.clone(), c, 12.5))
                                                             .on_hover_text("привязать метку к записи")
                                                             .clicked()
                                                         {
