@@ -847,6 +847,11 @@ impl App {
             app.start_semantic(&cc.egui_ctx);
         }
         app.check_updates(&cc.egui_ctx);
+        if std::env::var("RESH_OPEN_GRAPH").is_ok() {
+            app.view_graph = true;
+            app.locked = false;
+            app.show_pin_setup = false;
+        }
         app.restart_pipeline();
         app
     }
@@ -929,8 +934,8 @@ impl App {
                 });
             }
             let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
-            let k: f32 = 175.0;
-            let rest: f32 = 150.0;
+            let k: f32 = 250.0;
+            let rest: f32 = 195.0;
             let mut temp = 60.0f32;
             let edges3: Vec<(u64, u64, f32)> = edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
             for _ in 0..180 {
@@ -943,7 +948,13 @@ impl App {
                         let mut delta = pa - pb;
                         let mut dist = delta.length();
                         if dist < 1.0 {
-                            delta = egui::vec2(0.5, 0.5);
+                            // детерминированное псевдослучайное направление из хэша пары —
+                            // иначе совпавшие узлы толкают друг друга в одну сторону и не разъезжаются
+                            let h = ids[i]
+                                .wrapping_mul(2654435761)
+                                .wrapping_add(ids[j].wrapping_mul(40503));
+                            let ang = (h % 1024) as f32 / 1024.0 * std::f32::consts::TAU;
+                            delta = egui::vec2(ang.cos(), ang.sin());
                             dist = 1.0;
                         }
                         let force = k * k / dist;
@@ -961,7 +972,7 @@ impl App {
                     let delta = pa - pb;
                     let dist = delta.length().max(1.0);
                     // линейная пружина с длиной покоя: не даёт узлам схлопнуться в точку
-                    let force = (dist - rest) * 2.2 * (0.4 + score * 0.6);
+                    let force = (dist - rest) * 0.35 * (0.4 + score * 0.6);
                     let v = delta / dist * force;
                     *disp.get_mut(&a).unwrap() -= v;
                     *disp.get_mut(&b).unwrap() += v;
@@ -1033,8 +1044,8 @@ impl App {
                 let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
                 let edges3: Vec<(u64, u64, f32)> =
                     edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
-                let k: f32 = 175.0;
-                let rest: f32 = 150.0;
+                let k: f32 = 250.0;
+                let rest: f32 = 195.0;
                 for _ in 0..2 {
                     let mut disp: std::collections::HashMap<u64, egui::Vec2> =
                         ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
@@ -1045,10 +1056,14 @@ impl App {
                             let mut delta = pa - pb;
                             let mut dist = delta.length();
                             if dist < 1.0 {
-                                delta = egui::vec2(0.5, 0.5);
+                                let h = ids[i]
+                                    .wrapping_mul(2654435761)
+                                    .wrapping_add(ids[j].wrapping_mul(40503));
+                                let ang = (h % 1024) as f32 / 1024.0 * std::f32::consts::TAU;
+                                delta = egui::vec2(ang.cos(), ang.sin());
                                 dist = 1.0;
                             }
-                            let force = k * k / dist;
+                            let force = (k * k / dist).min(120.0);
                             let v = delta / dist * force;
                             *disp.get_mut(&ids[i]).unwrap() += v;
                             *disp.get_mut(&ids[j]).unwrap() -= v;
@@ -1062,7 +1077,7 @@ impl App {
                         let pb = self.graph_pos[&b];
                         let delta = pa - pb;
                         let dist = delta.length().max(1.0);
-                        let force = (dist - rest) * 2.2 * (0.4 + score * 0.6);
+                        let force = ((dist - rest) * 0.35 * (0.4 + score * 0.6)).clamp(-45.0, 45.0);
                         let v = delta / dist * force;
                         *disp.get_mut(&a).unwrap() -= v;
                         *disp.get_mut(&b).unwrap() += v;
@@ -1075,10 +1090,10 @@ impl App {
                         let grav = self.graph_pos[id].to_vec2() * -0.008;
                         let force = disp[id] + grav;
                         let mut vel = (self.graph_vel.get(id).copied().unwrap_or(egui::Vec2::ZERO)
-                            + force * 0.012)
-                            * 0.82;
-                        if vel.length() > 14.0 {
-                            vel = vel / vel.length() * 14.0;
+                            + force * 0.010)
+                            * 0.60;
+                        if vel.length() > 10.0 {
+                            vel = vel / vel.length() * 10.0;
                         }
                         self.graph_vel.insert(*id, vel);
                         let p = self.graph_pos[id] + vel;
@@ -2787,6 +2802,18 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.heading("Журнал");
                     ui.label(format!("Записей: {}", self.entries.len()));
+                    ui.separator();
+                    // кнопка диктовки прямо из интерфейса — то же самое, что горячая клавиша
+                    let rec_label = if self.recording { "■ Стоп" } else { "● Записать" };
+                    let rec_btn = if self.recording {
+                        egui::Button::new(egui::RichText::new(rec_label).color(egui::Color32::WHITE))
+                            .fill(egui::Color32::from_rgb(200, 60, 60))
+                    } else {
+                        egui::Button::new(rec_label)
+                    };
+                    if ui.add(rec_btn).on_hover_text(format!("то же, что клавиша {}", self.cfg.hotkey)).clicked() {
+                        let _ = self.ctrl_tx.send(());
+                    }
                     ui.separator();
                     if ui.button("Граф").clicked() {
                         self.view_graph = true;
