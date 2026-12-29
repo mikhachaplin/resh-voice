@@ -43,6 +43,8 @@ struct Config {
     pin_auth: String,
     #[serde(default = "default_hotkey")]
     hotkey: String,
+    #[serde(default = "default_lock_hotkey")]
+    lock_hotkey: String,
     #[serde(default = "default_hotkey_mode")]
     hotkey_mode: String,
     #[serde(default)]
@@ -78,6 +80,9 @@ fn default_link_threshold() -> f32 {
     0.28
 }
 
+fn default_lock_hotkey() -> String {
+    "Ctrl+Shift+L".to_string()
+}
 fn default_hotkey() -> String {
     "Ctrl+Shift+D".to_string()
 }
@@ -131,6 +136,7 @@ fn load_config() -> Config {
         pin_salt: String::new(),
         pin_auth: String::new(),
         hotkey: default_hotkey(),
+        lock_hotkey: default_lock_hotkey(),
         hotkey_mode: default_hotkey_mode(),
         mic_device: String::new(),
         pin_declined: false,
@@ -460,6 +466,13 @@ impl TagFilter {
 }
 
 /// Правая выезжающая панель связей: список связанных записей и просмотр записей внутри неё.
+/// что сейчас записываем в диалоге захвата сочетания
+#[derive(Clone, Copy, PartialEq)]
+enum HkCapture {
+    Mic,
+    Lock,
+}
+
 struct LinkPanel {
     /// запись журнала, чьи связи показаны исходным списком
     root: u64,
@@ -791,6 +804,13 @@ struct App {
     tag_edit_input: String,
     tag_edit_color: u8,
     link_panel: Option<LinkPanel>,
+    // глобальный хоткей блокировки
+    lock_rx: Option<Receiver<()>>,
+    lock_stop: Option<Arc<AtomicBool>>,
+    lock_hotkey_active: String,
+    // захват сочетания «как в играх»
+    capture: Option<HkCapture>,
+    capture_armed: bool,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
@@ -839,6 +859,46 @@ pub fn beep(ok: bool) {
 
 fn pin_is_set(cfg: &Config) -> bool {
     !cfg.pin_auth.is_empty() && !cfg.pin_salt.is_empty()
+}
+
+/// Опрос клавиатуры для захвата сочетания: (ctrl, shift, alt, vk первой нажатой клавиши, esc).
+/// Virtual-key коды позиционные и не зависят от раскладки — совпадают с тем, что ждёт RegisterHotKey.
+fn hk_scan() -> (bool, bool, bool, Option<u32>, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe {
+        let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+        let ctrl = down(VK_CONTROL as u16);
+        let shift = down(VK_SHIFT as u16);
+        let alt = down(VK_MENU as u16);
+        let esc = down(VK_ESCAPE as u16);
+        let mut key = None;
+        for vk in (0x30u16..=0x39).chain(0x41..=0x5A).chain(0x70..=0x7B).chain([0x20]) {
+            if down(vk) {
+                key = Some(vk as u32);
+                break;
+            }
+        }
+        (ctrl, shift, alt, key, esc)
+    }
+}
+
+fn hk_vk_name(vk: u32) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_string()),
+        0x70..=0x7B => Some(format!("F{}", vk - 0x70 + 1)),
+        0x20 => Some("Space".to_string()),
+        _ => None,
+    }
+}
+
+fn hk_combo(ctrl: bool, shift: bool, alt: bool, vk: u32) -> Option<String> {
+    let key = hk_vk_name(vk)?;
+    let mut parts = Vec::new();
+    if ctrl { parts.push("Ctrl".to_string()); }
+    if shift { parts.push("Shift".to_string()); }
+    if alt { parts.push("Alt".to_string()); }
+    parts.push(key);
+    Some(parts.join("+"))
 }
 
 /// Окно, активное прямо сейчас — захватываем в момент старта записи,
@@ -1155,6 +1215,11 @@ impl App {
             tag_edit_input: String::new(),
             tag_edit_color: 0,
             link_panel: None,
+            lock_rx: None,
+            lock_stop: None,
+            lock_hotkey_active: String::new(),
+            capture: None,
+            capture_armed: false,
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
@@ -1595,6 +1660,149 @@ impl App {
 
     /// Правая панель связей поверх журнала: список связанных записей с поиском,
     /// просмотр записей с «проваливанием» по цепочке связей.
+    /// Держит глобальный слушатель хоткея блокировки в соответствии с конфигом:
+    /// работает только когда установлен PIN, перезапускается при смене сочетания.
+    fn ensure_lock_listener(&mut self) {
+        let want = if pin_is_set(&self.cfg) {
+            self.cfg.lock_hotkey.clone()
+        } else {
+            String::new()
+        };
+        if want == self.lock_hotkey_active {
+            return;
+        }
+        if let Some(stop) = self.lock_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.lock_rx = None;
+        self.lock_hotkey_active = want.clone();
+        if want.is_empty() {
+            return;
+        }
+        if let Some((mods, vk)) = hotkey::parse_hotkey(&want) {
+            let (tx, rx) = channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            hotkey::spawn_hotkey_listener(mods, vk, tx, stop.clone());
+            self.lock_rx = Some(rx);
+            self.lock_stop = Some(stop);
+        } else {
+            log_line(&format!("lock hotkey «{}» не распознан", want));
+        }
+    }
+
+    fn lock_now(&mut self, ctx: &egui::Context) {
+        if self.locked || !pin_is_set(&self.cfg) {
+            return;
+        }
+        self.locked = true;
+        self.pin_input.clear();
+        self.pin_error.clear();
+        self.capture = None;
+        // показываем окно с вводом кода — пользователь видит, что журнал заблокирован
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        log_line("журнал заблокирован");
+    }
+
+    /// Модальный захват сочетания клавиш: ждём отпускания всех клавиш,
+    /// затем первое нажатое сочетание становится новым хоткеем. Esc — отмена.
+    fn capture_dialog(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.capture else { return };
+        let (ctrl, shift, alt, key, esc) = hk_scan();
+        if esc && self.capture_armed {
+            self.capture = None;
+            return;
+        }
+        let anything_down = ctrl || shift || alt || key.is_some();
+        if !self.capture_armed {
+            if !anything_down {
+                self.capture_armed = true;
+            }
+        }
+        let mut captured: Option<String> = None;
+        if self.capture_armed {
+            if let Some(vk) = key {
+                captured = hk_combo(ctrl, shift, alt, vk);
+            }
+        }
+        let title = match target {
+            HkCapture::Mic => "Клавиша диктовки",
+            HkCapture::Lock => "Клавиша блокировки",
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label("Нажмите новое сочетание клавиш.");
+                ui.add_space(6.0);
+                // живой предпросмотр удерживаемых модификаторов
+                let mut parts: Vec<String> = Vec::new();
+                if ctrl { parts.push("Ctrl".into()); }
+                if shift { parts.push("Shift".into()); }
+                if alt { parts.push("Alt".into()); }
+                if let Some(vk) = key {
+                    if let Some(name) = hk_vk_name(vk) {
+                        parts.push(name);
+                    }
+                }
+                let preview = if parts.is_empty() {
+                    "…".to_string()
+                } else {
+                    parts.join(" + ")
+                };
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(preview).monospace().size(20.0));
+                    ui.add_space(4.0);
+                });
+                if key.is_some() && !(ctrl || shift || alt) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 90, 90),
+                        "нужен модификатор: Ctrl, Shift или Alt",
+                    );
+                } else {
+                    ui.weak("Esc — отмена");
+                }
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    if ui.button("Отмена").clicked() {
+                        self.capture = None;
+                    }
+                });
+            });
+        if !open {
+            self.capture = None;
+        }
+        if self.capture.is_none() {
+            return;
+        }
+        ctx.request_repaint(); // опрос клавиатуры — нужен постоянный репAINT
+        if let Some(combo) = captured {
+            if !(ctrl || shift || alt) {
+                return; // без модификатора не назначаем — съедало бы печать
+            }
+            match target {
+                HkCapture::Mic => {
+                    self.cfg.hotkey = combo.clone();
+                    save_config(&self.cfg);
+                    self.restart_pipeline();
+                }
+                HkCapture::Lock => {
+                    self.cfg.lock_hotkey = combo.clone();
+                    save_config(&self.cfg);
+                    self.lock_hotkey_active.clear(); // форсируем перезапуск слушателя
+                }
+            }
+            self.settings_msg = format!("назначено: {combo}");
+            self.capture = None;
+            log_line(&format!("hotkey назначен захватом: {combo}"));
+        }
+    }
+
     fn link_panel_ui(&mut self, ctx: &egui::Context) {
         if self.link_panel.is_none() {
             return;
@@ -2593,6 +2801,17 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // глобальный хоткей блокировки: слушатель живёт отдельно от пайплайна диктовки
+        self.ensure_lock_listener();
+        let mut lock_pressed = false;
+        if let Some(rx) = &self.lock_rx {
+            while rx.try_recv().is_ok() {
+                lock_pressed = true;
+            }
+        }
+        if lock_pressed {
+            self.lock_now(ctx);
+        }
         // крестик не завершает, а прячет в трей; настоящий выход — через меню трея
         if self.tray_hwnd.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2914,6 +3133,7 @@ impl eframe::App for App {
         }
 
         // ---------- экран блокировки ----------
+        self.capture_dialog(ctx);
         if self.locked {
             appearance::access(ctx, 330., |ui| {
                 ui.heading("Журнал заблокирован");
@@ -2999,8 +3219,16 @@ impl eframe::App for App {
                 }
                 if pin_is_set(&self.cfg) {
                     ui.separator();
-                    if ui.button("Блокировка").clicked() {
+                    let lock_btn = egui::Button::new(egui::RichText::new("🔒").size(14.0))
+                        .min_size(egui::vec2(26.0, 22.0));
+                    if ui
+                        .add(lock_btn)
+                        .on_hover_text(format!("заблокировать журнал ({})", self.cfg.lock_hotkey))
+                        .clicked()
+                    {
                         self.locked = true;
+                        self.pin_input.clear();
+                        self.pin_error.clear();
                         self.show_journal();
                     }
                 }
@@ -3392,24 +3620,18 @@ impl eframe::App for App {
                                     });
                                     ui.horizontal(|ui| {
                                         appearance::field(ui, "Горячая клавиша");
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.cfg.hotkey)
-                                                .desired_width(140.0),
-                                        );
-                                        if resp.changed() {
-                                            save_config(&self.cfg);
+                                        ui.label(egui::RichText::new(&self.cfg.hotkey).monospace());
+                                        if ui.button("Изменить").clicked() {
+                                            self.capture = Some(HkCapture::Mic);
+                                            self.capture_armed = false;
                                         }
-                                        if resp.lost_focus() {
-                                            self.restart_pipeline();
-                                        }
-                                        let valid = hotkey::parse_hotkey(&self.cfg.hotkey).is_some();
-                                        if valid {
-                                            ui.colored_label(ui.visuals().hyperlink_color, "Формат верный");
-                                        } else {
+                                        if self.cfg.hotkey == self.cfg.lock_hotkey {
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(230, 90, 90),
-                                                "не распознана",
+                                                "совпадает с клавишей блокировки",
                                             );
+                                        } else {
+                                            ui.weak("нажмите «Изменить» и затем само сочетание");
                                         }
                                     });
                                     ui.horizontal(|ui| {
@@ -3729,6 +3951,27 @@ impl eframe::App for App {
                                                         "защита снята, журнал расшифрован".into();
                                                     log_line("pin снят пользователем");
                                                 }
+                                            }
+                                        });
+                                    }
+                                    if pin_is_set(&self.cfg) {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            appearance::field(ui, "Клавиша блокировки");
+                                            ui.label(
+                                                egui::RichText::new(&self.cfg.lock_hotkey).monospace(),
+                                            );
+                                            if ui.button("Изменить").clicked() {
+                                                self.capture = Some(HkCapture::Lock);
+                                                self.capture_armed = false;
+                                            }
+                                            if self.cfg.lock_hotkey == self.cfg.hotkey {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(230, 90, 90),
+                                                    "совпадает с клавишей диктовки",
+                                                );
+                                            } else {
+                                                ui.weak("мгновенно запирает журнал из любого окна");
                                             }
                                         });
                                     }
