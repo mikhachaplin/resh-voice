@@ -1,0 +1,22 @@
+# Сборка
+/target
+*.exe
+
+# Модели распознавания (скачиваются отдельно, ~41 МБ)
+/models
+
+# Пользовательские данные — НИКОГДА не коммитить
+dictaphone-config.json
+dictaphone-journal.bin
+dictaphone-links.json
+dictaphone-log.txt
+dictaphone.log
+resh-voice-news.json
+
+# Временные/тестовые артефакты
+test.ogg
+ffmpeg.exe
+_patch*.py
+*.png
+*_check.py
+tmp*

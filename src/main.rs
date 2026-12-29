@@ -1,0 +1,2591 @@
+#![windows_subsystem = "windows"]
+//! Resh Voice — локальный голосовой ввод для Windows.
+//! Голосовые боту и диктовка с микрофона → tinyasr локально → автовставка в активное поле + журнал.
+
+use eframe::egui;
+
+mod appearance;
+mod audio;
+mod crypto;
+mod hotkey;
+mod linker;
+mod mic;
+mod paste;
+mod telegram;
+mod tray;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+// ---------- config ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Config {
+    #[serde(default)]
+    theme: appearance::Appearance,
+    #[serde(default)]
+    telegram_token: String,
+    #[serde(default = "default_true")]
+    autopaste: bool,
+    #[serde(default = "default_lang")]
+    lang: String,
+    #[serde(default)]
+    hotwords: String,
+    #[serde(default)]
+    pin_salt: String,
+    #[serde(default)]
+    pin_auth: String,
+    #[serde(default = "default_hotkey")]
+    hotkey: String,
+    #[serde(default = "default_hotkey_mode")]
+    hotkey_mode: String,
+    #[serde(default)]
+    mic_device: String,
+
+    /// telegram user id владельца; 0 — ещё не привязан, первый написавший станет владельцем
+    #[serde(default)]
+    allowed_user_id: i64,
+    /// порог автоматического связывания: выше — меньше, но точнее связи
+    #[serde(default = "default_link_threshold")]
+    link_threshold: f32,
+    /// пользователь отказался от кода защиты при первом запуске — больше не спрашивать
+    #[serde(default)]
+    pin_declined: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_lang() -> String {
+    "ru".to_string()
+}
+fn default_link_threshold() -> f32 {
+    0.28
+}
+
+fn default_hotkey() -> String {
+    "Ctrl+Shift+D".to_string()
+}
+fn default_hotkey_mode() -> String {
+    "toggle".to_string()
+}
+
+fn config_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("dictaphone-config.json")
+}
+
+fn log_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("dictaphone.log")
+}
+
+fn log_line(msg: &str) {
+    use std::io::Write;
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+    {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+fn load_config() -> Config {
+    let p = config_path();
+    if let Ok(text) = std::fs::read_to_string(&p) {
+        if let Ok(cfg) = serde_json::from_str(&text) {
+            return cfg;
+        }
+    }
+    Config {
+        theme: Default::default(),
+        telegram_token: String::new(),
+        autopaste: true,
+        lang: default_lang(),
+        hotwords: String::new(),
+        allowed_user_id: 0,
+        link_threshold: default_link_threshold(),
+        pin_salt: String::new(),
+        pin_auth: String::new(),
+        hotkey: default_hotkey(),
+        hotkey_mode: default_hotkey_mode(),
+        mic_device: String::new(),
+        pin_declined: false,
+    }
+}
+
+fn save_config(cfg: &Config) {
+    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(config_path(), text);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct LinksFile {
+    /// связи, созданные пользователем вручную — не удаляются пересчётом никогда
+    manual: Vec<(u64, u64)>,
+    /// автоматические связи, которые пользователь удалил — не воскресают
+    hidden: Vec<(u64, u64)>,
+}
+
+fn links_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("dictaphone-links.json")
+}
+
+fn load_links_file() -> LinksFile {
+    std::fs::read(links_path())
+        .ok()
+        .and_then(|d| serde_json::from_slice(&d).ok())
+        .unwrap_or_default()
+}
+
+fn save_links_file(lf: &LinksFile) {
+    if let Ok(t) = serde_json::to_string_pretty(lf) {
+        let _ = std::fs::write(links_path(), t);
+    }
+}
+
+fn pair_key(a: u64, b: u64) -> (u64, u64) {
+    (a.min(b), a.max(b))
+}
+
+fn journal_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("dictaphone-journal.bin")
+}
+
+/// Журнал шифруется ключом из PIN, если PIN установлен; без PIN — plaintext JSON.
+fn save_journal(entries: &[Entry], key: Option<&[u8; 32]>, pin_set: bool) {
+    let json = match serde_json::to_vec(entries) {
+        Ok(j) => j,
+        Err(_) => return,
+    };
+    let data = if pin_set {
+        match key {
+            Some(k) => match crypto::encrypt(k, &json) {
+                Ok(enc) => enc,
+                Err(_) => return,
+            },
+            // ключ ещё не выведен (приложение не разблокировали) — не пишем plaintext вместо шифра
+            None => return,
+        }
+    } else {
+        json
+    };
+    let _ = std::fs::write(journal_path(), data);
+}
+
+fn load_journal(key: Option<&[u8; 32]>, pin_set: bool) -> Vec<Entry> {
+    let data = match std::fs::read(journal_path()) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    let json = if pin_set {
+        match key.and_then(|k| crypto::decrypt(k, &data).ok()) {
+            Some(j) => j,
+            None => return Vec::new(),
+        }
+    } else {
+        data
+    };
+    serde_json::from_slice(&json).unwrap_or_default()
+}
+
+// ---------- journal entries ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    id: u64,
+    ts: i64,
+    text: String,
+    from: String,
+    duration: u32,
+    #[serde(skip)]
+    editing: bool,
+}
+
+// языки встроенной модели en-ru-uk.tzf
+const LANGS: &[(&str, &str)] = &[
+    ("ru", "Русский"),
+    ("en", "English"),
+    ("uk", "Українська"),
+];
+
+fn lang_name(code: &str) -> String {
+    LANGS
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, n)| n.to_string())
+        .unwrap_or_else(|| code.to_string())
+}
+
+/// Переносимый формат журнала: id не экспортируем — на разных машинах счётчики
+/// независимы и совпадают, поэтому дедупликация только по содержимому (ts + текст).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExportEntry {
+    ts: i64,
+    text: String,
+    from: String,
+    duration: u32,
+}
+
+fn export_journal(entries: &[Entry]) -> Result<PathBuf, String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Сохранить журнал")
+        .set_file_name("resh-voice-journal.json")
+        .add_filter("Журнал Resh Voice", &["json"])
+        .save_file()
+        .ok_or("отменено")?;
+    let rows: Vec<ExportEntry> = entries
+        .iter()
+        .map(|e| ExportEntry { ts: e.ts, text: e.text.clone(), from: e.from.clone(), duration: e.duration })
+        .collect();
+    let json = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| format!("запись: {e}"))?;
+    Ok(path)
+}
+
+/// Возвращает (добавлено, дублей пропущено).
+fn import_journal(entries: &mut Vec<Entry>, next_id: &mut u64) -> Result<(usize, usize), String> {
+    let path = rfd::FileDialog::new()
+        .set_title("Загрузить журнал")
+        .add_filter("Журнал Resh Voice", &["json"])
+        .pick_file()
+        .ok_or("отменено")?;
+    let data = std::fs::read(&path).map_err(|e| format!("чтение: {e}"))?;
+    let rows: Vec<ExportEntry> = serde_json::from_slice(&data)
+        .map_err(|e| format!("это не файл журнала Resh Voice: {e}"))?;
+    let mut added = 0usize;
+    let mut dupes = 0usize;
+    for row in rows {
+        let exists = entries.iter().any(|e| e.ts == row.ts && e.text == row.text);
+        if exists {
+            dupes += 1;
+            continue;
+        }
+        entries.push(Entry {
+            id: *next_id,
+            ts: row.ts,
+            text: row.text,
+            from: row.from,
+            duration: row.duration,
+            editing: false,
+        });
+        *next_id += 1;
+        added += 1;
+    }
+    entries.sort_by(|a, b| b.ts.cmp(&a.ts));
+    Ok((added, dupes))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NewsItem {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    url: String,
+}
+
+const NEWS_URL: &str = "https://resh-team.ru/api/news.json";
+
+fn fetch_news() -> Result<Vec<NewsItem>, String> {
+    let connector = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(std::time::Duration::from_secs(10))
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .tls_connector(std::sync::Arc::new(connector))
+        .build();
+    let resp = agent
+        .get(NEWS_URL)
+        .call()
+        .map_err(|e| format!("нет связи: {e}"))?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    // принимаем оба формата: {"news": [...]} и просто [...]
+    let items: Vec<NewsItem> = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            if let Some(arr) = v.get("news") {
+                serde_json::from_value(arr.clone()).ok()
+            } else {
+                serde_json::from_value(v).ok()
+            }
+        })
+        .ok_or("сервер вернул неожиданный формат")?;
+    Ok(items)
+}
+
+fn news_cache_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("resh-voice-news.json")
+}
+
+// ---------- shared pipeline messages ----------
+
+enum PipeMsg {
+    Transcribed {
+        ts: i64,
+        from: String,
+        duration: u32,
+        text: String,
+        // окно, которое было активно в момент старта записи — восстанавливаем фокус перед вставкой
+        hwnd: isize,
+    },
+    Recording(bool),
+    Level(f32),
+    Status(String),
+    OwnerBound { user_id: i64, name: String },
+}
+
+// ---------- transcription worker state ----------
+
+struct AsrEngine {
+    models: tinyasr::Models,
+}
+
+impl AsrEngine {
+    fn load() -> Result<Self, String> {
+        let dir = PathBuf::from(r"D:\AI\Qwen4\agent\data\tinyasr-models");
+        let asr = dir.join("en-ru-uk.tzf");
+        let vad = dir.join("silero_vad.onnx");
+        if !asr.exists() || !vad.exists() {
+            return Err(format!("нет файлов модели в {}", dir.display()));
+        }
+        let mut models = tinyasr::Models::load_file(&asr, &vad).map_err(|e| e.to_string())?;
+        models.set_threads(4);
+        let para = dir.join("tinypar.tpar");
+        if para.exists() {
+            if let Ok(bytes) = std::fs::read(&para) {
+                let _ = models.set_para(Some(&bytes));
+            }
+        }
+        Ok(AsrEngine { models })
+    }
+
+    fn transcribe(&self, pcm: &[f32], lang: &str, hotwords: &[&str]) -> Result<String, String> {
+        let mut t = tinyasr::Transcription::new(&self.models, lang, tinyasr::DEFAULT_BEAM)?;
+        if !hotwords.is_empty() {
+            t.set_context_phrases(hotwords, 0.0);
+        }
+        t.push(pcm);
+        t.finish();
+        let mut out = String::new();
+        for piece in t {
+            for w in piece {
+                if !out.is_empty() && !w.join {
+                    out.push(' ');
+                }
+                out.push_str(w.text.trim());
+            }
+        }
+        Ok(out.trim().to_string())
+    }
+}
+
+// ---------- main app ----------
+
+use tray::TrayCmd;
+
+struct App {
+    cfg: Config,
+    entries: Vec<Entry>,
+    next_id: u64,
+    rx: Receiver<PipeMsg>,
+    ctrl_tx: Sender<()>,
+    status: String,
+    bot_running: bool,
+    stop_flag: Arc<AtomicBool>,
+    paste_log: String,
+    recording: bool,
+    rec_level: f32,
+    // защита и состояние интерфейса
+    locked: bool,
+    show_pin_setup: bool,
+    pin_input: String,
+    pin_error: String,
+    enc_key: Option<[u8; 32]>,
+    journal_dirty: bool,
+    show_settings: bool,
+    show_about: bool,
+    show_news: bool,
+    news: Vec<NewsItem>,
+    news_rx: Option<Receiver<Result<Vec<NewsItem>, String>>>,
+    news_msg: String,
+    news_loaded_at: std::time::Instant,
+    pin_new1: String,
+    pin_new2: String,
+    pin_remove: String,
+    settings_msg: String,
+    tray_rx: Receiver<TrayCmd>,
+    tray_hwnd: Option<isize>,
+    window: tray::Window,
+    filter: String,
+    confirm_delete: Option<u64>,
+    mic_list: Vec<String>,
+    tg_check: Option<Receiver<Result<String, String>>>,
+    tg_check_msg: String,
+    lang_search: String,
+    links: Vec<(u64, u64, f32)>,
+    link_rx: Option<Receiver<Vec<(u64, u64, f32)>>>,
+    links_dirty: bool,
+    scroll_to: Option<u64>,
+    view_graph: bool,
+    graph_pos: std::collections::HashMap<u64, egui::Pos2>,
+    graph_dirty: bool,
+    graph_zoom: f32,
+    graph_pan: egui::Vec2,
+    manual_links: Vec<(u64, u64)>,
+    hidden_links: Vec<(u64, u64)>,
+    /// объединённые связи: (a, b, сила, ручная)
+    merged_links: Vec<(u64, u64, f32, bool)>,
+    graph_selected: Option<u64>,
+    link_from: Option<u64>,
+}
+
+pub fn beep(ok: bool) {
+    // звуковая индикация старта/стопа записи — окно обычно скрыто в трее
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        MessageBeep(if ok { 0x00000040 } else { 0x00000010 });
+    }
+}
+
+fn pin_is_set(cfg: &Config) -> bool {
+    !cfg.pin_auth.is_empty() && !cfg.pin_salt.is_empty()
+}
+
+/// Окно, активное прямо сейчас — захватываем в момент старта записи,
+/// чтобы вернуть фокус перед вставкой текста.
+fn foreground_hwnd() -> isize {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
+}
+
+/// Все клавиши хоткея всё ещё зажаты? (для режима «удерживать»)
+fn hotkey_still_down(mods: u32, vk: u32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe {
+        let down = |k: i32| (GetAsyncKeyState(k) as u16) & 0x8000 != 0;
+        if !down(vk as i32) {
+            return false;
+        }
+        if mods & MOD_CONTROL != 0 && !down(VK_CONTROL as i32) {
+            return false;
+        }
+        if mods & MOD_SHIFT != 0 && !down(VK_SHIFT as i32) {
+            return false;
+        }
+        if mods & MOD_ALT != 0 && !down(VK_MENU as i32) {
+            return false;
+        }
+        if mods & MOD_WIN != 0 && !down(VK_LWIN as i32) && !down(VK_RWIN as i32) {
+            return false;
+        }
+        true
+    }
+}
+
+fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool>, ctrl_rx: Receiver<()>) {
+    std::thread::spawn(move || {
+        // telegram worker — только если есть токен; микрофон работает и без него
+        let has_token = !cfg.telegram_token.trim().is_empty();
+        let (btx, brx) = channel();
+        let mut tg_handle = None;
+        if has_token {
+            let stop2 = stop.clone();
+            let token = cfg.telegram_token.clone();
+            tg_handle = Some(std::thread::spawn(move || telegram::run_worker(token, btx, stop2)));
+        }
+
+        let mut owner: i64 = cfg.allowed_user_id;
+        let engine = match AsrEngine::load() {
+            Ok(e) => Some(e),
+            Err(e) => {
+                let _ = tx.send(PipeMsg::Status(format!("модель не загружена: {e}")));
+                None
+            }
+        };
+        let hotwords: Vec<String> = cfg
+            .hotwords
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // хоткey диктовки с микрофона: слушатель шлёт () при каждом нажатии
+        let (hk_tx, hk_rx) = channel::<()>();
+        let hk_parsed = hotkey::parse_hotkey(&cfg.hotkey);
+        if let Some((mods, vk)) = hk_parsed {
+            hotkey::spawn_hotkey_listener(mods, vk, hk_tx.clone(), stop.clone());
+        } else {
+            log_line(&format!(
+                "hotkey «{}» не распознан — диктовка с микрофона выключена",
+                cfg.hotkey
+            ));
+        }
+        let hold_mode = cfg.hotkey_mode == "hold";
+        let mut mic_session: Option<mic::CaptureSession> = None;
+        let mut rec_hwnd: isize = 0;
+
+        let sender = telegram::TelegramBot::new(&cfg.telegram_token);
+
+        // WM_HOTKEY при удержании клавиши приходит ПОВТОРНО (автоповтор клавиатуры) —
+        // поэтому после каждого принятого нажатия ждём полного отпускания комбинации,
+        // иначе hold-режим превращается в мигалку старт/стоп. Кнопка «стоп» оверлея
+        // не фильтруется — она не зависит от клавиш.
+        let mut hk_armed = true;
+
+        while !stop.load(Ordering::Relaxed) {
+            // перевзводим затвор, как только комбинация полностью отпущена
+            if !hk_armed {
+                if let Some((m, v)) = hk_parsed {
+                    if !hotkey_still_down(m, v) {
+                        hk_armed = true;
+                    }
+                } else {
+                    hk_armed = true;
+                }
+            }
+            let mut toggle = false;
+            while ctrl_rx.try_recv().is_ok() {
+                toggle = true;
+            }
+            let mut hk_hit = false;
+            while hk_rx.try_recv().is_ok() {
+                hk_hit = true;
+            }
+            if hk_hit && hk_armed {
+                toggle = true;
+                hk_armed = false;
+            }
+            if toggle {
+                if let Some(session) = mic_session.take() {
+                    beep(false);
+                    let _ = tx.send(PipeMsg::Recording(false));
+                    let _ = tx.send(PipeMsg::Status("расшифровываю…".into()));
+                    let result = session.stop_and_samples().and_then(|pcm| {
+                        let dur = (pcm.len() / 16000) as u32;
+                        let eng = engine
+                            .as_ref()
+                            .ok_or_else(|| "модель не загружена".to_string())?;
+                        let hw: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
+                        eng.transcribe(&pcm, &cfg.lang, &hw).map(|t| (t, dur))
+                    });
+                    match result {
+                        Ok((text, dur)) => {
+                            if text.is_empty() {
+                                let _ = tx.send(PipeMsg::Status("речь не распознана (пусто)".into()));
+                            } else {
+                                let ts = chrono::Utc::now().timestamp();
+                                let _ = tx.send(PipeMsg::Transcribed {
+                                    ts,
+                                    from: "🎙 микрофон".into(),
+                                    duration: dur,
+                                    text,
+                                    hwnd: rec_hwnd,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(PipeMsg::Status(format!("микрофон: {e}")));
+                        }
+                    }
+                } else {
+                    match mic::start_capture(&cfg.mic_device) {
+                        Ok(sess) => {
+                            mic_session = Some(sess);
+                            rec_hwnd = foreground_hwnd();
+                            beep(true);
+                            let _ = tx.send(PipeMsg::Recording(true));
+                            let _ = tx.send(PipeMsg::Status("🎙 идёт запись".into()));
+                            // режим «удерживать»: сторожевой поток шлёт стоп при отпускании клавиш
+                            if hold_mode {
+                                if let Some((mods, vk)) = hk_parsed {
+                                    let hk_tx2 = hk_tx.clone();
+                                    std::thread::spawn(move || {
+                                        // даём время на полное нажатие комбинации, затем ждём отпускания
+                                        std::thread::sleep(std::time::Duration::from_millis(250));
+                                        loop {
+                                            std::thread::sleep(std::time::Duration::from_millis(40));
+                                            if !hotkey_still_down(mods, vk) {
+                                                let _ = hk_tx2.send(());
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(PipeMsg::Status(format!("микрофон не стартовал: {e}")));
+                            log_line(&format!("mic start: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(sess) = &mic_session {
+                let _ = tx.send(PipeMsg::Level(sess.recent_rms()));
+            }
+            match brx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(ev) => match ev {
+                    telegram::BotEvent::Voice {
+                        bytes,
+                        duration,
+                        ts,
+                        from,
+                        chat_id,
+                        user_id,
+                    } => {
+                        // приватность: бот обслуживает только владельца
+                        if owner != 0 && user_id != owner {
+                            log_line(&format!("игнорирую чужое голосовое от {from} (id {user_id})"));
+                            continue;
+                        }
+                        if owner == 0 {
+                            // первый написавший становится владельцем
+                            owner = user_id;
+                            let _ = tx.send(PipeMsg::OwnerBound { user_id, name: from.clone() });
+                            if chat_id != 0 {
+                                let _ = sender.send_message(
+                                    chat_id,
+                                    "Вы привязаны как владелец. Все остальные пользователи бот игнорирует.",
+                                );
+                            }
+                        }
+                        let _ = tx.send(PipeMsg::Status(format!("расшифровываю {} c…", duration)));
+                        let result = (|| {
+                            let pcm = audio::decode_to_16k(&bytes)?;
+                            let eng = engine.as_ref().ok_or("модель не загружена")?;
+                            let hw: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
+                            eng.transcribe(&pcm, &cfg.lang, &hw)
+                        })();
+                        match result {
+                            Ok(text) => {
+                                if text.is_empty() {
+                                    let _ = tx.send(PipeMsg::Status("речь не распознана (пусто)".into()));
+                                } else {
+                                    // дублируем расшифровку ответом в чат
+                                    if chat_id != 0 {
+                                        if let Err(e) = sender.send_message(chat_id, &text) {
+                                            log_line(&format!("send_message: {e}"));
+                                        }
+                                    }
+                                    let _ = tx.send(PipeMsg::Transcribed {
+                                        ts,
+                                        from,
+                                        duration,
+                                        text,
+                                        hwnd: foreground_hwnd(),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(PipeMsg::Status(format!("ошибка распознавания: {e}")));
+                            }
+                        }
+                    }
+                    telegram::BotEvent::Error(e) => {
+                        let _ = tx.send(PipeMsg::Status(e));
+                    }
+                    _ => {}
+                },
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if !has_token {
+                        // telegram worker не запущен — brx висит на незаполненном канале,
+                        // просто продолжаем цикл ради хоткея
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        drop(brx);
+        if let Some(h) = tg_handle {
+            let _ = h.join();
+        }
+    });
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        let cfg = load_config();
+        let window = tray::Window::new(cc);
+        appearance::install(&cc.egui_ctx);
+        cfg.theme.apply(&cc.egui_ctx);
+
+        let lf = load_links_file();
+        let (tray_tx, tray_rx) = window.channel();
+        let tray_hwnd = tray::spawn_tray(tray_tx);
+
+        // если PIN не установлен — журнал не зашифрован, грузим сразу;
+        // если установлен — расшифровка только после ввода кода (разблокировка)
+        let protected = pin_is_set(&cfg);
+        let entries = if protected {
+            Vec::new()
+        } else {
+            load_journal(None, false)
+        };
+        let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+
+        let mut app = App {
+            bot_running: false,
+            locked: protected,
+            show_pin_setup: !protected && !cfg.pin_declined,
+            pin_input: String::new(),
+            pin_error: String::new(),
+            enc_key: None,
+            journal_dirty: false,
+            show_settings: false,
+            show_about: false,
+            show_news: false,
+            news: std::fs::read(news_cache_path())
+                .ok()
+                .and_then(|d| serde_json::from_slice(&d).ok())
+                .unwrap_or_default(),
+            news_rx: None,
+            news_msg: String::new(),
+            news_loaded_at: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            pin_new1: String::new(),
+            pin_new2: String::new(),
+            pin_remove: String::new(),
+            settings_msg: String::new(),
+            tray_rx,
+            tray_hwnd,
+            window,
+            filter: String::new(),
+            confirm_delete: None,
+            mic_list: mic::input_devices(),
+            tg_check: None,
+            tg_check_msg: String::new(),
+            lang_search: String::new(),
+            links: Vec::new(),
+            link_rx: None,
+            links_dirty: true,
+            scroll_to: None,
+            view_graph: false,
+            graph_pos: std::collections::HashMap::new(),
+            graph_dirty: true,
+            graph_zoom: 1.0,
+            graph_pan: egui::Vec2::ZERO,
+            manual_links: lf.manual,
+            hidden_links: lf.hidden,
+            merged_links: Vec::new(),
+            graph_selected: None,
+            link_from: None,
+            recording: false,
+            rec_level: 0.0,
+            cfg,
+            entries,
+            next_id,
+            rx: channel().1,
+            ctrl_tx: channel().0,
+            status: "запуск…".into(),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            paste_log: String::new(),
+        };
+        app.restart_pipeline();
+        app
+    }
+
+    /// Перезапуск фонового пайплайна (telegram + хоткей + микрофон).
+    /// Вызывается автоматически при изменении настроек — ручных кнопок нет.
+    fn restart_pipeline(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (tx, rx) = self.window.channel();
+        self.rx = rx;
+        let (ctrl_tx, ctrl_rx) = channel::<()>();
+        self.ctrl_tx = ctrl_tx;
+        self.stop_flag = Arc::new(AtomicBool::new(false));
+        self.bot_running = !self.cfg.telegram_token.trim().is_empty();
+        spawn_pipeline(self.cfg.clone(), tx, self.stop_flag.clone(), ctrl_rx);
+    }
+
+    /// Экран графа связей: узлы — записи, рёбра — лексическая близость.
+    /// Клик по узлу открывает боковую панель с текстом и управлением связями.
+    fn render_graph(&mut self, ui: &mut egui::Ui) {
+        const MAX_NODES: usize = 200;
+
+        let nodes: Vec<(u64, i64, String)> = self
+            .entries
+            .iter()
+            .take(MAX_NODES)
+            .map(|e| (e.id, e.ts, e.text.chars().take(80).collect()))
+            .collect();
+        let visible: std::collections::HashSet<u64> = nodes.iter().map(|n| n.0).collect();
+        let edges: Vec<(u64, u64, f32, bool)> = self
+            .merged_links
+            .iter()
+            .copied()
+            .filter(|(a, b, _, _)| visible.contains(a) && visible.contains(b))
+            .collect();
+
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.link_from.take().is_none() && self.graph_selected.take().is_none() {
+                self.view_graph = false;
+            }
+        }
+        egui::Area::new("graph_nav".into())
+            .fixed_pos(ui.max_rect().min + egui::vec2(14., 14.))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("← Журнал").clicked() {
+                            self.view_graph = false;
+                            self.link_from = None;
+                            self.graph_selected = None;
+                        }
+                        ui.separator();
+                        if self.link_from.is_some() {
+                            ui.strong("Выберите вторую запись");
+                            if ui.button("Отмена").clicked() {
+                                self.link_from = None;
+                            }
+                        } else {
+                            ui.strong("Граф");
+                            ui.weak(format!("{} записей · {} связей", nodes.len(), edges.len()));
+                        }
+                    });
+                });
+            });
+        if nodes.is_empty() {
+            ui.centered_and_justified(|ui| ui.label("Нет записей"));
+            return;
+        }
+
+        // --- раскладка (та же физика FR) ---
+        let need_layout =
+            self.graph_dirty || nodes.iter().any(|n| !self.graph_pos.contains_key(&n.0));
+        if need_layout {
+            let n = nodes.len() as f32;
+            for (i, (id, _, _)) in nodes.iter().enumerate() {
+                self.graph_pos.entry(*id).or_insert_with(|| {
+                    let ang = (i as f32) / n * std::f32::consts::TAU;
+                    egui::pos2(ang.cos() * 200.0, ang.sin() * 200.0)
+                });
+            }
+            let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
+            let k: f32 = 130.0;
+            let mut temp = 60.0f32;
+            let edges3: Vec<(u64, u64, f32)> = edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
+            for _ in 0..180 {
+                let mut disp: std::collections::HashMap<u64, egui::Vec2> =
+                    ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
+                for i in 0..ids.len() {
+                    for j in (i + 1)..ids.len() {
+                        let pa = self.graph_pos[&ids[i]];
+                        let pb = self.graph_pos[&ids[j]];
+                        let mut delta = pa - pb;
+                        let mut dist = delta.length();
+                        if dist < 1.0 {
+                            delta = egui::vec2(0.5, 0.5);
+                            dist = 1.0;
+                        }
+                        let force = k * k / dist;
+                        let v = delta / dist * force;
+                        *disp.get_mut(&ids[i]).unwrap() += v;
+                        *disp.get_mut(&ids[j]).unwrap() -= v;
+                    }
+                }
+                for &(a, b, score) in &edges3 {
+                    if !self.graph_pos.contains_key(&a) || !self.graph_pos.contains_key(&b) {
+                        continue;
+                    }
+                    let pa = self.graph_pos[&a];
+                    let pb = self.graph_pos[&b];
+                    let delta = pa - pb;
+                    let dist = delta.length().max(1.0);
+                    let force = dist * dist / k * (0.4 + score);
+                    let v = delta / dist * force;
+                    *disp.get_mut(&a).unwrap() -= v;
+                    *disp.get_mut(&b).unwrap() += v;
+                }
+                for id in &ids {
+                    let d = disp[id];
+                    let len = d.length().max(0.01);
+                    let step = d / len * len.min(temp);
+                    let grav = self.graph_pos[id].to_vec2() * -0.015;
+                    self.graph_pos.insert(*id, self.graph_pos[id] + step + grav);
+                }
+                temp *= 0.97;
+            }
+            self.graph_dirty = false;
+        }
+
+        // Камера зависит только от холста, не от размеров открытой заметки.
+        let mut close_panel = false;
+        let mut start_link = false;
+        let mut delete_link: Option<(u64, u64, bool)> = None;
+
+        {
+            let (resp, painter) = ui.allocate_painter(
+                ui.available_size(),
+                egui::Sense::click_and_drag(),
+            );
+            let rect = resp.rect;
+            if resp.dragged() {
+                self.graph_pan += resp.drag_delta();
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            if resp.contains_pointer() {
+                let (wheel, pinch, cursor) = ui.input(|i| (
+                    i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()
+                ));
+                if let Some(cursor) = cursor {
+                    let old = self.graph_zoom;
+                    self.graph_zoom = (old * pinch * (wheel * 0.003).exp()).clamp(0.2, 8.);
+                    let anchor = cursor - rect.center();
+                    self.graph_pan = anchor + (self.graph_pan - anchor) * (self.graph_zoom / old);
+                }
+            }
+            egui::Area::new("graph_zoom".into())
+                .anchor(egui::Align2::LEFT_BOTTOM, [14., -14.])
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let old = self.graph_zoom;
+                            if ui.add_sized([34., 32.], egui::Button::new("−")).clicked() {
+                                self.graph_zoom = (old / 1.25).max(0.2);
+                            }
+                            ui.monospace(format!("{:3.0}%", old * 100.));
+                            if ui.add_sized([34., 32.], egui::Button::new("+")).clicked() {
+                                self.graph_zoom = (old * 1.25).min(8.);
+                            }
+                            self.graph_pan *= self.graph_zoom / old;
+                            if ui.button("Вписать").on_hover_text("Показать весь граф").clicked() {
+                                self.graph_zoom = 1.;
+                                self.graph_pan = egui::Vec2::ZERO;
+                            }
+                        });
+                    });
+                });
+
+            // fit раскладки в экран
+            let mut min = egui::pos2(f32::MAX, f32::MAX);
+            let mut max = egui::pos2(f32::MIN, f32::MIN);
+            for (id, _, _) in &nodes {
+                if let Some(p) = self.graph_pos.get(id) {
+                    min.x = min.x.min(p.x);
+                    min.y = min.y.min(p.y);
+                    max.x = max.x.max(p.x);
+                    max.y = max.y.max(p.y);
+                }
+            }
+            let span_x = (max.x - min.x).max(100.0);
+            let span_y = (max.y - min.y).max(100.0);
+            let fit = ((rect.width() - 80.).max(1.) / span_x)
+                .min((rect.height() - 164.).max(1.) / span_y) * self.graph_zoom;
+            let mid = egui::pos2((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+            let center = rect.center() + self.graph_pan;
+            let to_screen = |p: egui::Pos2| -> egui::Pos2 { center + (p - mid) * fit };
+
+            let mut deg: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+            for &(a, b, _, _) in &edges {
+                *deg.entry(a).or_insert(0) += 1;
+                *deg.entry(b).or_insert(0) += 1;
+            }
+
+            // рёбра: ручные — акцентные и толще
+            let edge_color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+            let accent = ui.visuals().hyperlink_color;
+            for &(a, b, score, manual) in &edges {
+                if let (Some(&pa), Some(&pb)) = (self.graph_pos.get(&a), self.graph_pos.get(&b)) {
+                    let (col, w) = if manual {
+                        (accent, 2.6)
+                    } else {
+                        let alpha = (60.0 + score * 160.0).min(200.0) as u8;
+                        (
+                            egui::Color32::from_rgba_unmultiplied(
+                                edge_color.r(),
+                                edge_color.g(),
+                                edge_color.b(),
+                                alpha,
+                            ),
+                            0.8 + score * 2.2,
+                        )
+                    };
+                    painter.line_segment([to_screen(pa), to_screen(pb)], egui::Stroke::new(w, col));
+                }
+            }
+
+            // узлы
+            let selected = self.graph_selected;
+            let linking = self.link_from;
+            let mut clicked: Option<u64> = None;
+            for (id, ts, snippet) in &nodes {
+                let Some(&pos) = self.graph_pos.get(id) else { continue };
+                let center_px = to_screen(pos);
+                let d = deg.get(id).copied().unwrap_or(0);
+                let radius = if d > 0 { 7.0 + (d as f32).min(8.0) * 1.6 } else { 4.5 };
+                let node_rect = egui::Rect::from_center_size(
+                    center_px,
+                    egui::vec2(radius * 2.0 + 6.0, radius * 2.0 + 6.0),
+                );
+                let node_resp =
+                    ui.interact(node_rect, ui.id().with(("node", id)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if node_resp.clicked() {
+                    clicked = Some(*id);
+                }
+                let hovered = node_resp.hovered();
+                let is_sel = selected == Some(*id);
+                let is_src = linking == Some(*id);
+                let color = if is_src {
+                    egui::Color32::from_rgb(120, 220, 130)
+                } else if is_sel || hovered {
+                    accent
+                } else if d == 0 {
+                    ui.visuals()
+                        .widgets
+                        .noninteractive
+                        .fg_stroke
+                        .color
+                        .gamma_multiply(0.45)
+                } else {
+                    accent.gamma_multiply(0.75)
+                };
+                painter.circle_filled(center_px, radius, color);
+                if is_sel || is_src {
+                    painter.circle_stroke(center_px, radius + 3.0, egui::Stroke::new(2.0_f32, color));
+                }
+                if hovered {
+                    painter.circle_stroke(
+                        center_px,
+                        radius + 2.0,
+                        egui::Stroke::new(1.2_f32, accent),
+                    );
+                    let t = chrono::DateTime::from_timestamp(*ts, 0)
+                        .map(|x| x.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+                        .unwrap_or_default();
+                    node_resp.on_hover_ui(|ui| {
+                        ui.set_max_width(280.0);
+                        ui.label(egui::RichText::new(t).strong());
+                        ui.label(snippet);
+                        ui.label(
+                            egui::RichText::new("клик — открыть панель записи").small().weak(),
+                        );
+                    });
+                }
+            }
+
+            if let Some(hit) = clicked {
+                if let Some(src) = self.link_from {
+                    // завершаем ручное связывание
+                    if src != hit {
+                        let key = pair_key(src, hit);
+                        if !self.manual_links.contains(&key) {
+                            self.manual_links.push(key);
+                        }
+                        // если пара была скрыта — воскрешаем
+                        self.hidden_links.retain(|&x| x != key);
+                        self.graph_dirty = true;
+                        save_links_file(&LinksFile {
+                            manual: self.manual_links.clone(),
+                            hidden: self.hidden_links.clone(),
+                        });
+                    }
+                    self.link_from = None;
+                } else {
+                    self.graph_selected = Some(hit);
+                }
+            }
+
+            // --- боковая панель записи ---
+            if let Some(sel) = self.graph_selected {
+                let entry = self.entries.iter().find(|e| e.id == sel).cloned();
+                egui::Area::new("graph_note".into())
+                    .anchor(egui::Align2::RIGHT_TOP, [-14., 72.])
+                    .show(ui.ctx(), |ui| {
+                    ui.set_width((rect.width() - 40.).min(350.));
+                    if let Some(e) = entry {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let t = chrono::DateTime::from_timestamp(e.ts, 0)
+                                    .map(|x| {
+                                        x.with_timezone(&chrono::Local)
+                                            .format("%d.%m.%Y %H:%M")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_default();
+                                ui.label(egui::RichText::new(t).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Закрыть").clicked() {
+                                            close_panel = true;
+                                        }
+                                    },
+                                );
+                            });
+                            egui::ScrollArea::vertical().id_salt(("note", sel))
+                                .max_height((rect.height() * 0.38).max(70.))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(&e.text).size(15.0))
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                            if ui.button("Связать с другой записью").clicked() {
+                                start_link = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("Связи:").small().weak());
+                            let mine: Vec<(u64, u64, f32, bool)> = self
+                                .merged_links
+                                .iter()
+                                .copied()
+                                .filter(|&(a, b, _, _)| a == sel || b == sel)
+                                .collect();
+                            if mine.is_empty() {
+                                ui.label(egui::RichText::new("нет").small().weak());
+                            }
+                            egui::ScrollArea::vertical().id_salt(("edges", sel))
+                                .max_height((rect.height() * 0.62 - 260.).max(48.))
+                                .show(ui, |ui| {
+                            for (a, b, score, manual) in mine {
+                                let other = if a == sel { b } else { a };
+                                let summary = self
+                                    .entries
+                                    .iter()
+                                    .find(|x| x.id == other)
+                                    .map(|x| {
+                                        let t = chrono::DateTime::from_timestamp(x.ts, 0)
+                                            .map(|d| {
+                                                d.with_timezone(&chrono::Local)
+                                                    .format("%d.%m %H:%M")
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_default();
+                                        let w: String = x.text.chars().take(38).collect();
+                                        format!("{t} — {w}")
+                                    })
+                                    .unwrap_or_else(|| "запись удалена".into());
+                                ui.horizontal(|ui| {
+                                    let tag = if manual { "Ручная" } else { "Авто" };
+                                    ui.label(egui::RichText::new(tag).small().weak());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Убрать").clicked() {
+                                                delete_link = Some((a, b, manual));
+                                            }
+                                            ui.add(egui::Label::new(egui::RichText::new(&summary).small())
+                                                .truncate()).on_hover_text(summary);
+                                        },
+                                    );
+                                });
+                                let _ = score;
+                            }
+                            });
+                        });
+                    } else {
+                        ui.label("Запись не найдена (вне журнала?).");
+                        if ui.small_button("закрыть").clicked() {
+                            close_panel = true;
+                        }
+                    }
+                });
+            }
+        }
+
+        // применяем действия вне заимствований
+        if close_panel {
+            self.graph_selected = None;
+            self.link_from = None;
+        }
+        if start_link {
+            self.link_from = self.graph_selected;
+        }
+        if let Some((a, b, manual)) = delete_link {
+            let key = pair_key(a, b);
+            if manual {
+                self.manual_links.retain(|&x| x != key);
+            } else if !self.hidden_links.contains(&key) {
+                self.hidden_links.push(key);
+            }
+            save_links_file(&LinksFile {
+                manual: self.manual_links.clone(),
+                hidden: self.hidden_links.clone(),
+            });
+            self.graph_dirty = true;
+        }
+    }
+
+    /// Возврат в журнал: все прочие экраны закрываются.
+    fn show_journal(&mut self) {
+        self.view_graph = false;
+        self.show_news = false;
+        self.show_settings = false;
+        self.show_about = false;
+    }
+
+    /// Фоновое обновление новостей, если кэш старше 10 минут и загрузка не идёт.
+    fn refresh_news(&mut self, ctx: &egui::Context) {
+        if self.news_loaded_at.elapsed().as_secs() <= 600 || self.news_rx.is_some() {
+            return;
+        }
+        let (txn, rxn) = channel();
+        self.news_rx = Some(rxn);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = txn.send(fetch_news());
+            ctx2.request_repaint();
+        });
+    }
+
+    fn save_journal_now(&mut self) {
+        save_journal(&self.entries, self.enc_key.as_ref(), pin_is_set(&self.cfg));
+        self.journal_dirty = false;
+    }
+
+    /// Разблокировка: сверяем хэш, выводим ключ, подгружаем зашифрованный журнал.
+    fn try_unlock(&mut self) {
+        let auth = crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_input);
+        if auth != self.cfg.pin_auth {
+            self.pin_error = "неверный код".into();
+            self.pin_input.clear();
+            return;
+        }
+        let key = crypto::derive_key(&self.cfg.pin_salt, &self.pin_input);
+        self.pin_input.clear();
+        self.pin_error.clear();
+        let mut loaded = load_journal(Some(&key), true);
+        if !loaded.is_empty() {
+            // дедупликация: повторная разблокировка не должна клонировать записи —
+            // файл уже содержит то, что есть в памяти (ключ совпадения: время+текст)
+            let existing: std::collections::HashSet<(i64, String)> = self
+                .entries
+                .iter()
+                .map(|e| (e.ts, e.text.clone()))
+                .collect();
+            loaded.retain(|e| !existing.contains(&(e.ts, e.text.clone())));
+            let max_loaded = loaded.iter().map(|e| e.id).max().unwrap_or(0);
+            for e in &mut self.entries {
+                e.id += max_loaded;
+            }
+            self.entries.extend(loaded.drain(..));
+            self.entries.sort_by(|a, b| b.ts.cmp(&a.ts));
+        }
+        self.next_id = self.entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+        self.enc_key = Some(key);
+        self.locked = false;
+        self.links_dirty = true;
+        self.journal_dirty = true;
+    }
+
+    /// Оверлей записи: маленькое always-on-top окно у нижнего края экрана.
+    /// with_active(false) — не крадёт фокус у поля, куда пойдёт текст.
+    fn show_recording_overlay(&mut self, ctx: &egui::Context) {
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Resh Voice — запись")
+            .with_inner_size([216.0, 48.0])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_transparent(true)
+            .with_active(false);
+        if let Some(m) = monitor {
+            builder = builder.with_position([(m.x - 216.0) / 2.0, m.y - 48.0 - 90.0]);
+        }
+        let ctrl = self.ctrl_tx.clone();
+        let level = self.rec_level;
+        ctx.show_viewport_deferred(
+            egui::ViewportId::from_hash_of("rec_overlay"),
+            builder,
+            move |vctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
+                    .show(vctx, |ui| {
+                      egui::Frame::new()
+                        .fill(vctx.style().visuals.window_fill)
+                        .stroke(vctx.style().visuals.widgets.noninteractive.bg_stroke)
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .outer_margin(2)
+                        .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            // зелёная точка, яркость и размер — от уровня микрофона
+                            let gain = (level * 9.0).min(1.0);
+                            let r = 4.5 + gain * 4.5;
+                            let alpha = (110.0 + 145.0 * gain) as u8;
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                r,
+                                egui::Color32::from_rgba_unmultiplied(90, 225, 135, alpha),
+                            );
+                            ui.label(egui::RichText::new("Запись").size(14.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("■ Стоп").clicked() {
+                                    let _ = ctrl.send(());
+                                }
+                            });
+                        });
+                      });
+                    });
+                vctx.request_repaint_after(std::time::Duration::from_millis(60));
+            },
+        );
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // крестик не завершает, а прячет в трей; настоящий выход — через меню трея
+        if self.tray_hwnd.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // команды из трея
+        let mut quit = false;
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCmd::Copy if !self.locked && !self.show_pin_setup => {
+                    if let Some(entry) = self.entries.first() {
+                        self.paste_log = paste::copy_only(&entry.text)
+                            .map(|_| "Скопировано".to_string())
+                            .unwrap_or_else(|e| e);
+                    }
+                }
+                TrayCmd::Open | TrayCmd::Copy => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+                TrayCmd::Quit => quit = true,
+            }
+        }
+
+        // Пока работает предыдущий расчёт, собираем изменения для одного нового снимка.
+        if let Some(rx) = &self.link_rx {
+            match rx.try_recv() {
+                Ok(links) => {
+                    self.link_rx = None;
+                    if !self.links_dirty && self.links != links {
+                        self.links = links;
+                        self.graph_dirty = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.link_rx = None;
+                    self.status = "Не удалось обновить связи".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.links_dirty && self.link_rx.is_none() {
+            self.links_dirty = false;
+            let snap: Vec<_> = self.entries.iter().map(|e| (e.id, e.text.clone())).collect();
+            let (tx, rx) = channel();
+            self.link_rx = Some(rx);
+            let threshold = self.cfg.link_threshold;
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(linker::compute_links(&snap, threshold, 6));
+                ctx.request_repaint();
+            });
+        }
+        // объединяем автоматические связи с ручными; скрытые пользователем не показываем
+        {
+            let mut merged: Vec<(u64, u64, f32, bool)> = Vec::new();
+            for &(a, b, sc) in &self.links {
+                if self.hidden_links.contains(&pair_key(a, b)) {
+                    continue;
+                }
+                merged.push((a, b, sc, false));
+            }
+            for &(a, b) in &self.manual_links {
+                // ручная связь заменяет автоматическую, если пара уже есть
+                merged.retain(|(x, y, _, m)| !(!m && pair_key(*x, *y) == pair_key(a, b)));
+                merged.push((a, b, 1.0, true));
+            }
+            self.merged_links = merged;
+        }
+
+        // ответ загрузки новостей
+        if let Some(rx) = &self.news_rx {
+            if let Ok(res) = rx.try_recv() {
+                match res {
+                    Ok(items) => {
+                        self.news_loaded_at = std::time::Instant::now();
+                        if let Ok(t) = serde_json::to_string(&items) {
+                            let _ = std::fs::write(news_cache_path(), t);
+                        }
+                        self.news_msg.clear();
+                        self.news = items;
+                    }
+                    Err(e) => {
+                        if self.news.is_empty() {
+                            self.news_msg = e;
+                        }
+                    }
+                }
+                self.news_rx = None;
+            }
+        }
+
+        // результат проверки telegram-токена
+        if let Some(rx) = &self.tg_check {
+            if let Ok(res) = rx.try_recv() {
+                self.tg_check_msg = match res {
+                    Ok(name) => format!("подключено: {name}"),
+                    Err(e) => e,
+                };
+                self.tg_check = None;
+            }
+        }
+        // drain pipeline messages
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                PipeMsg::Transcribed {
+                    ts,
+                    from,
+                    duration,
+                    text,
+                    hwnd,
+                } => {
+                    log_line(&format!("transcribed {duration}s"));
+                    if self.cfg.autopaste {
+                        match paste::paste_text_at(&text, hwnd) {
+                            Ok(_) => {
+                                self.paste_log = "вставлено в активное поле".into();
+                                log_line("paste: ok");
+                            }
+                            Err(e) => {
+                                self.paste_log = format!("не вставилось: {e}");
+                                log_line(&format!("paste error: {e}"));
+                            }
+                        }
+                    } else {
+                        let _ = paste::copy_only(&text);
+                        self.paste_log = "скопировано в буфер".into();
+                    }
+                    self.entries.insert(
+                        0,
+                        Entry {
+                            id: self.next_id,
+                            ts,
+                            text,
+                            from,
+                            duration,
+                            editing: false,
+                        },
+                    );
+                    self.next_id += 1;
+                    self.links_dirty = true;
+                    self.journal_dirty = true;
+                    self.status = "готов".into();
+                }
+                PipeMsg::Recording(on) => {
+                    self.recording = on;
+                    if !on {
+                        self.rec_level = 0.0;
+                    }
+                }
+                PipeMsg::Level(v) => {
+                    // сглаживание, чтобы пульсация была живой, но не дёрганой
+                    self.rec_level = self.rec_level * 0.55 + v * 0.45;
+                }
+                PipeMsg::Status(s) => {
+                    log_line(&format!("status: {s}"));
+                    self.status = s;
+                }
+                PipeMsg::OwnerBound { user_id, name } => {
+                    self.cfg.allowed_user_id = user_id;
+                    save_config(&self.cfg);
+                    self.status = format!("владелец привязан: {name} — чужие сообщения игнорируются");
+                    log_line(&format!("owner bound: {name} id={user_id}"));
+                }
+            }
+        }
+        if self.journal_dirty {
+            self.save_journal_now();
+        }
+        if quit {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(hwnd) = self.tray_hwnd.take() {
+                tray::shutdown(hwnd);
+            }
+            log_line("выход через трей");
+            std::process::exit(0);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+
+        // оверлей записи живёт поверх всех экранов, даже заблокированных
+        if self.recording {
+            self.show_recording_overlay(ctx);
+        }
+
+        // ---------- экран создания PIN (первый запуск) ----------
+        if self.show_pin_setup {
+            appearance::access(ctx, 420., |ui| {
+                ui.heading("Защитите журнал кодом");
+                ui.add_space(10.0);
+                ui.label("Код шифрует журнал и защищает настройки. Если забудете его, восстановить записи не получится.");
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    appearance::field(ui, "Новый код");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pin_new1)
+                            .password(true)
+                            .desired_width(166.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    appearance::field(ui, "Повторите код");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.pin_new2)
+                            .password(true)
+                            .desired_width(166.0),
+                    );
+                });
+                if !self.pin_error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(230, 90, 90), &self.pin_error);
+                }
+                ui.add_space(10.0);
+                if ui.add(appearance::primary("Установить код")).clicked() {
+                    if self.pin_new1.len() < 4 {
+                        self.pin_error = "минимум 4 символа".into();
+                    } else if self.pin_new1 != self.pin_new2 {
+                        self.pin_error = "коды не совпадают".into();
+                    } else {
+                        let salt = crypto::gen_salt();
+                        self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
+                        self.enc_key = Some(crypto::derive_key(&salt, &self.pin_new1));
+                        self.cfg.pin_salt = salt;
+                        save_config(&self.cfg);
+                        self.pin_new1.clear();
+                        self.pin_new2.clear();
+                        self.pin_error.clear();
+                        self.show_pin_setup = false;
+                        self.journal_dirty = true; // перезаписать журнал уже зашифрованным
+                        log_line("pin установлен");
+                    }
+                }
+                ui.add_space(14.0);
+                if ui
+                    .small_button("пропустить — оставить без защиты")
+                    .clicked()
+                {
+                    self.cfg.pin_declined = true;
+                    save_config(&self.cfg);
+                    self.show_pin_setup = false;
+                    log_line("pin пропущен пользователем");
+                }
+            });
+            return;
+        }
+
+        // ---------- экран блокировки ----------
+        if self.locked {
+            appearance::access(ctx, 330., |ui| {
+                ui.heading("Журнал заблокирован");
+                ui.add_space(6.0);
+                ui.label("Введите код, чтобы открыть записи и настройки.");
+                ui.add_space(14.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.pin_input)
+                        .password(true)
+                        .desired_width(236.0)
+                        .hint_text("Код доступа"),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !self.pin_error.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(230, 90, 90), &self.pin_error);
+                }
+                ui.add_space(12.0);
+                if ui.add(appearance::primary("Разблокировать")).clicked() || enter {
+                    self.try_unlock();
+                }
+            });
+            return;
+        }
+
+        if self.view_graph {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
+                .show(ctx, |ui| self.render_graph(ui));
+            return;
+        }
+        // ---------- основной интерфейс ----------
+        let bar = egui::Frame::new()
+            .fill(ctx.style().visuals.window_fill)
+            .inner_margin(egui::Margin::symmetric(20, 12));
+        egui::TopBottomPanel::top("top").frame(bar).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                appearance::brand(ui);
+                ui.separator();
+                let (label, color) = if self.bot_running {
+                    ("●  Telegram", ui.visuals().hyperlink_color)
+                } else {
+                    ("Telegram не подключён", ui.visuals().weak_text_color())
+                };
+                ui.colored_label(color, label);
+                ui.separator();
+                // единый ряд вкладок: журнал · граф · новости · настройки · о разработчике
+                let journal_active =
+                    !self.view_graph && !self.show_news && !self.show_settings && !self.show_about;
+                if ui.selectable_label(journal_active, "Журнал").clicked() {
+                    self.show_journal();
+                }
+                if ui.selectable_label(self.show_news, "Новости").clicked() {
+                    self.show_journal();
+                    self.show_news = true;
+                    self.refresh_news(ctx);
+                }
+                if ui.selectable_label(self.show_settings, "Настройки").clicked() {
+                    self.show_journal();
+                    self.show_settings = true;
+                }
+                if ui.selectable_label(self.show_about, "О разработчике").clicked() {
+                    self.show_journal();
+                    self.show_about = true;
+                }
+                if pin_is_set(&self.cfg) {
+                    ui.separator();
+                    if ui.button("Блокировка").clicked() {
+                        self.locked = true;
+                        self.show_journal();
+                    }
+                }
+            });
+        });
+
+        egui::TopBottomPanel::bottom("bottom")
+            .frame(bar)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&self.status);
+                    if !self.paste_log.is_empty() {
+                        ui.separator();
+                        ui.label(&self.paste_log);
+                    }
+                });
+            });
+
+        if self.show_news {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(20)
+                        .fill(ctx.style().visuals.panel_fill),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Новости");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let refreshing = self.news_rx.is_some();
+                            if ui
+                                .add_enabled(!refreshing, egui::Button::new("Обновить"))
+                                .clicked()
+                            {
+                                let (txn, rxn) = channel();
+                                self.news_rx = Some(rxn);
+                                let ctx2 = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = txn.send(fetch_news());
+                                    ctx2.request_repaint();
+                                });
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if self.news_rx.is_some() && self.news.is_empty() {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label("Загружаю…");
+                        });
+                    } else if self.news.is_empty() {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("Новостей нет").size(16.0).weak());
+                            if !self.news_msg.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("не удалось загрузить: {}", self.news_msg))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                        });
+                    } else {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            for item in &self.news {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&item.title).strong().size(16.0));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(egui::RichText::new(&item.date).small().weak());
+                                            },
+                                        );
+                                    });
+                                    if !item.text.is_empty() {
+                                        ui.label(&item.text);
+                                    }
+                                    if !item.url.is_empty() && ui.link("Читать на сайте").clicked() {
+                                        let _ = std::process::Command::new("cmd")
+                                            .args(["/c", "start", "", &item.url])
+                                            .spawn();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    }
+                });
+            return;
+        }
+
+        // ---------- страница «О программе» ----------
+        if self.show_about {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(20)
+                        .fill(ctx.style().visuals.panel_fill),
+                )
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        appearance::brand(ui);
+                        ui.label(
+                            egui::RichText::new(format!("версия {}", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(18.0);
+                        appearance::card(ui).inner_margin(24).show(ui, |ui| {
+                            ui.set_width(430.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Локальный голосовой ввод для Windows:\n\nголосовые из Telegram и диктовка с микрофона\nпревращаются в текст прямо на вашем компьютере —\nбез облаков и сторонних серверов.\nЖурнал хранится только у вас, под шифрованием.",
+                                    )
+                                    .size(15.0),
+                                );
+                                ui.add_space(14.0);
+                                if ui
+                                    .add(appearance::primary("Сайт автора — resh-team.ru"))
+                                    .clicked()
+                                {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", "https://resh-team.ru"])
+                                        .spawn();
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("Поддержать автора донатом — скоро")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Распознавание: tinyasr, полностью локально\nПереписка с ботом проходит через серверы Telegram —\nэто транспорт, программа ничего никуда не отправляет сама",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(10.0);
+                        if ui.small_button("← назад к журналу").clicked() {
+                            self.show_about = false;
+                        }
+                    });
+                });
+            return;
+        }
+
+        // ---------- настройки (автосохранение) ----------
+        if self.show_settings {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .inner_margin(20)
+                        .fill(ctx.style().visuals.panel_fill),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.heading("Настройки");
+                        ui.label(
+                            egui::RichText::new("применяются автоматически")
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(6.0);
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if self.cfg.theme.picker(ui) {
+                                save_config(&self.cfg);
+                            }
+                        });
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Telegram и распознавание");
+                            ui.label(egui::RichText::new(
+                                "Telegram необязателен: диктовка с микрофона работает и без него.\n\
+                                Свой бот нужен, чтобы превращать в текст голосовые сообщения —\n\
+                                он привязан только к вашей программе, данные идут напрямую."
+                            ).small().weak());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("1.");
+                                if ui.link("Откройте @BotFather в Telegram").clicked() {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", "https://t.me/botfather"])
+                                        .spawn();
+                                }
+                            });
+                            ui.label("2.  Отправьте /newbot, придумайте имя — получите токен");
+                            ui.label("3.  Вставьте токен ниже и напишите боту /start — он запомнит вас\n     как владельца и будет игнорировать всех остальных");
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Токен бота");
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.cfg.telegram_token)
+                                        .desired_width(340.0)
+                                        .password(true),
+                                );
+                                if resp.changed() {
+                                    save_config(&self.cfg);
+                                }
+                                if resp.lost_focus() {
+                                    self.restart_pipeline();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "");
+                                if ui.button("Проверить подключение").clicked() && self.tg_check.is_none() {
+                                    let token = self.cfg.telegram_token.trim().to_string();
+                                    let (tx, rx) = channel();
+                                    self.tg_check = Some(rx);
+                                    self.tg_check_msg = "проверяю…".into();
+                                    std::thread::spawn(move || {
+                                        let res = if token.is_empty() {
+                                            Err("сначала вставьте токен".to_string())
+                                        } else {
+                                            telegram::check_token(&token)
+                                        };
+                                        let _ = tx.send(res);
+                                    });
+                                }
+                                if !self.tg_check_msg.is_empty() {
+                                    ui.label(&self.tg_check_msg);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Владелец");
+                                if self.cfg.allowed_user_id != 0 {
+                                    ui.label(format!("привязан, id {}", self.cfg.allowed_user_id));
+                                    if ui.button("Сбросить").clicked() {
+                                        self.cfg.allowed_user_id = 0;
+                                        save_config(&self.cfg);
+                                        self.restart_pipeline();
+                                        self.status = "владелец сброшен — напишите боту заново".into();
+                                    }
+                                } else {
+                                    ui.label(egui::RichText::new(
+                                        "не привязан — напишите боту любое сообщение, и он запомнит вас"
+                                    ).small().weak());
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Язык распознавания");
+                                let cur = lang_name(&self.cfg.lang);
+                                let mut picked: Option<String> = None;
+                                egui::ComboBox::from_id_salt("lang_pick")
+                                    .selected_text(cur)
+                                    .width(170.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.lang_search)
+                                                .desired_width(160.0)
+                                                .hint_text("поиск…"),
+                                        );
+                                        ui.separator();
+                                        let q = self.lang_search.trim().to_lowercase();
+                                        for (code, name) in LANGS {
+                                            if !q.is_empty()
+                                                && !name.to_lowercase().contains(&q)
+                                                && !code.contains(&q)
+                                            {
+                                                continue;
+                                            }
+                                            if ui
+                                                .selectable_label(self.cfg.lang == *code, *name)
+                                                .clicked()
+                                            {
+                                                picked = Some(code.to_string());
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                if let Some(code) = picked {
+                                    self.cfg.lang = code;
+                                    self.lang_search.clear();
+                                    save_config(&self.cfg);
+                                    self.restart_pipeline();
+                                }
+                            });
+                        });
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Перенос журнала");
+                            ui.label(egui::RichText::new(
+                                "Экспорт сохраняет записи в файл JSON открытым текстом —\n\
+                                храните его как личный документ и удаляйте после переноса."
+                            ).small().weak());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Экспорт…").clicked() {
+                                    match export_journal(&self.entries) {
+                                        Ok(path) => self.status = format!("журнал сохранён: {}", path.display()),
+                                        Err(e) if e != "отменено" => self.status = format!("экспорт: {e}"),
+                                        _ => {}
+                                    }
+                                }
+                                if ui.button("Импорт…").clicked() {
+                                    match import_journal(&mut self.entries, &mut self.next_id) {
+                                        Ok((added, dupes)) => {
+                                            self.links_dirty |= added > 0;
+                                            self.save_journal_now();
+                                            self.status = format!(
+                                                "импорт: добавлено {added}, дублей пропущено {dupes}"
+                                            );
+                                        }
+                                        Err(e) if e != "отменено" => self.status = format!("импорт: {e}"),
+                                        _ => {}
+                                    }
+                                }
+                                ui.label(egui::RichText::new(
+                                    "при импорте совпадающие записи не дублируются"
+                                ).small().weak());
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Автосвязывание");
+                                let before = self.cfg.link_threshold;
+                                ui.add(
+                                    egui::Slider::new(&mut self.cfg.link_threshold, 0.15..=0.60)
+                                        .custom_formatter(|v, _| {
+                                            if v < 0.25 { "максимум связей".into() }
+                                            else if v < 0.35 { "сбалансированно".into() }
+                                            else if v < 0.48 { "строго".into() }
+                                            else { "минимум связей".into() }
+                                        })
+                                        
+                                );
+                                if (self.cfg.link_threshold - before).abs() > 0.001 {
+                                    save_config(&self.cfg);
+                                    self.links_dirty = true;
+                                }
+                            });
+                            ui.label(egui::RichText::new(
+                                "Насколько похожими должны быть записи, чтобы связаться автоматически.\n\
+                                Ручные связи этой настройкой не затрагиваются и не удаляются никогда."
+                            ).small().weak());
+                        });
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Диктовка с микрофона");
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Автовставка");
+                                if ui
+                                    .checkbox(&mut self.cfg.autopaste, "вставлять текст в активное поле")
+                                    .changed()
+                                {
+                                    save_config(&self.cfg);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Режим записи");
+                                let mut mode_changed = false;
+                                mode_changed |= ui
+                                    .selectable_value(
+                                        &mut self.cfg.hotkey_mode,
+                                        "toggle".to_string(),
+                                        "Нажал — старт, ещё раз — стоп",
+                                    )
+                                    .changed();
+                                mode_changed |= ui
+                                    .selectable_value(
+                                        &mut self.cfg.hotkey_mode,
+                                        "hold".to_string(),
+                                        "Удерживать пока говоришь",
+                                    )
+                                    .changed();
+                                if mode_changed {
+                                    save_config(&self.cfg);
+                                    self.restart_pipeline();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Горячая клавиша");
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.cfg.hotkey)
+                                        .desired_width(140.0),
+                                );
+                                if resp.changed() {
+                                    save_config(&self.cfg);
+                                }
+                                if resp.lost_focus() {
+                                    self.restart_pipeline();
+                                }
+                                let valid = hotkey::parse_hotkey(&self.cfg.hotkey).is_some();
+                                if valid {
+                                    ui.colored_label(ui.visuals().hyperlink_color, "Формат верный");
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(230, 90, 90),
+                                        "не распознана",
+                                    );
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                appearance::field(ui, "Микрофон");
+                                let current = if self.cfg.mic_device.is_empty() {
+                                    "по умолчанию".to_string()
+                                } else {
+                                    self.cfg.mic_device.clone()
+                                };
+                                let mut mic_changed = false;
+                                egui::ComboBox::from_id_salt("mic_sel")
+                                    .selected_text(current)
+                                    .width(280.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.cfg.mic_device.is_empty(),
+                                                "по умолчанию",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.cfg.mic_device.clear();
+                                            mic_changed = true;
+                                        }
+                                        for d in self.mic_list.clone() {
+                                            let sel = self.cfg.mic_device == d;
+                                            if ui.selectable_label(sel, &d).clicked() {
+                                                self.cfg.mic_device = d.clone();
+                                                mic_changed = true;
+                                            }
+                                        }
+                                    });
+                                if mic_changed {
+                                    save_config(&self.cfg);
+                                    self.restart_pipeline();
+                                }
+                                if ui.small_button("обновить").clicked() {
+                                    self.mic_list = mic::input_devices();
+                                }
+                            });
+                        });
+
+                        appearance::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.heading("Код доступа");
+                            if pin_is_set(&self.cfg) {
+                                ui.label("код установлен — журнал зашифрован");
+                            } else {
+                                ui.label("Код не установлен. Журнал хранится открытым текстом.");
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Новый код:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pin_new1)
+                                        .password(true)
+                                        .desired_width(120.0),
+                                );
+                                ui.label("ещё раз:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pin_new2)
+                                        .password(true)
+                                        .desired_width(120.0),
+                                );
+                                if ui
+                                    .button(if pin_is_set(&self.cfg) { "Сменить" } else { "Установить" })
+                                    .clicked()
+                                {
+                                    if self.pin_new1.len() < 4 {
+                                        self.settings_msg = "минимум 4 символа".into();
+                                    } else if self.pin_new1 != self.pin_new2 {
+                                        self.settings_msg = "коды не совпадают".into();
+                                    } else {
+                                        let salt = crypto::gen_salt();
+                                        self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
+                                        self.enc_key = Some(crypto::derive_key(&salt, &self.pin_new1));
+                                        self.cfg.pin_salt = salt;
+                                        save_config(&self.cfg);
+                                        self.pin_new1.clear();
+                                        self.pin_new2.clear();
+                                        self.settings_msg = "код обновлён, журнал перешифрован".into();
+                                        self.journal_dirty = true;
+                                    }
+                                }
+                            });
+                            // снятие защиты — только после подтверждения текущим кодом
+                            if pin_is_set(&self.cfg) {
+                                ui.horizontal(|ui| {
+                                    ui.label("Текущий код:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.pin_remove)
+                                            .password(true)
+                                            .desired_width(120.0),
+                                    );
+                                    if ui.button("Убрать защиту").clicked() {
+                                        let auth =
+                                            crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_remove);
+                                        if auth != self.cfg.pin_auth {
+                                            self.settings_msg = "неверный код — защита оставлена".into();
+                                        } else {
+                                            self.cfg.pin_auth.clear();
+                                            self.cfg.pin_salt.clear();
+                                            self.enc_key = None;
+                                            save_config(&self.cfg);
+                                            self.pin_remove.clear();
+                                            self.journal_dirty = true; // перезапишется открытым
+                                            self.settings_msg =
+                                                "защита снята, журнал расшифрован".into();
+                                            log_line("pin снят пользователем");
+                                        }
+                                    }
+                                });
+                            }
+                            if !self.settings_msg.is_empty() {
+                                ui.label(&self.settings_msg);
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        // ---------- журнал ----------
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .inner_margin(20)
+                    .fill(ctx.style().visuals.panel_fill),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Журнал");
+                    ui.label(format!("Записей: {}", self.entries.len()));
+                    ui.separator();
+                    if ui.button("Граф").clicked() {
+                        self.view_graph = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.filter.is_empty() && ui.button("Сбросить").clicked() {
+                            self.filter.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .desired_width(230.0)
+                                .hint_text("Поиск в расшифровках"),
+                        );
+                    });
+                });
+                ui.separator();
+
+                if self.entries.is_empty() {
+                    ui.add_space(60.0);
+                    ui.vertical_centered(|ui| {
+                        ui.heading("Здесь появятся расшифровки");
+                        if self.bot_running {
+                            ui.label(format!(
+                                "Отправьте голосовое боту или нажмите {} для записи.",
+                                self.cfg.hotkey
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "Диктуйте с микрофона клавишей {} — прямо сейчас,\n\
+                                или подключите Telegram-бота в настройках для голосовых сообщений.",
+                                self.cfg.hotkey
+                            ));
+                            ui.add_space(8.0);
+                            if ui.button("Открыть настройки").clicked() {
+                                self.show_settings = true;
+                            }
+                        }
+                    });
+                    return;
+                }
+                let filter = self.filter.trim().to_lowercase();
+                let today = chrono::Local::now().date_naive();
+                let mut copy_req: Option<String> = None;
+                let mut edit_done = false;
+                let mut delete_id: Option<u64> = None;
+                let mut confirm_id: Option<u64> = None;
+                let mut shown = 0usize;
+                let mut last_day: Option<chrono::NaiveDate> = None;
+
+                let links: Vec<(u64, u64, f32)> = self
+                    .merged_links
+                    .iter()
+                    .map(|&(a, b, sc, _)| (a, b, sc))
+                    .collect();
+                let summaries: std::collections::HashMap<u64, String> = self
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let t = chrono::DateTime::from_timestamp(e.ts, 0)
+                            .map(|d| d.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+                            .unwrap_or_default();
+                        let words: String = e.text.chars().take(45).collect();
+                        (e.id, format!("{t} — {words}"))
+                    })
+                    .collect();
+                let scroll_target = self.scroll_to;
+                let mut jump_to: Option<u64> = None;
+                let mut scrolled = false;
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for e in &mut self.entries {
+                            if !filter.is_empty() && !e.text.to_lowercase().contains(&filter) {
+                                continue;
+                            }
+                            shown += 1;
+                            let dt_local = chrono::DateTime::from_timestamp(e.ts, 0)
+                                .map(|t| t.with_timezone(&chrono::Local));
+                            let day = dt_local.map(|d| d.date_naive());
+                            if day != last_day {
+                                last_day = day;
+                                let label = match day {
+                                    Some(d) if d == today => "Сегодня".to_string(),
+                                    Some(d) if d == today.pred_opt().unwrap_or(today) => {
+                                        "Вчера".to_string()
+                                    }
+                                    Some(d) => d.format("%d.%m.%Y").to_string(),
+                                    None => "?".into(),
+                                };
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .strong()
+                                        .size(17.0)
+                                        .color(ui.visuals().hyperlink_color),
+                                );
+                            }
+                            let time = dt_local
+                                .map(|d| d.format("%H:%M").to_string())
+                                .unwrap_or_else(|| "?".into());
+
+                            ui.push_id(e.id, |ui| {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&time).strong());
+                                        ui.label(if e.from == "🎙 микрофон" {
+                                            "Микрофон"
+                                        } else {
+                                            "Telegram"
+                                        });
+                                        ui.label(format!("{} с", e.duration));
+                                    });
+                                    if e.editing {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut e.text)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(3),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&e.text).size(18.),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    }
+                                    let e_links = linker::links_of(&links, e.id);
+                                    if !e_links.is_empty() && !e.editing {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Связано:")
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                            for (other, score) in e_links.iter().take(4) {
+                                                if let Some(sum) = summaries.get(other) {
+                                                    let chip = format!("{} ({:.0}%)", sum, score * 100.0);
+                                                    if ui.small_button(chip).clicked() {
+                                                        jump_to = Some(*other);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Копировать").clicked() {
+                                            copy_req = Some(e.text.clone());
+                                        }
+                                        let edit_label = if e.editing {
+                                            "Готово"
+                                        } else {
+                                            "Изменить"
+                                        };
+                                        if ui.button(edit_label).clicked() {
+                                            e.editing = !e.editing;
+                                            if !e.editing {
+                                                edit_done = true;
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if self.confirm_delete == Some(e.id) {
+                                                    if ui
+                                                        .small_button(
+                                                            egui::RichText::new("точно удалить?")
+                                                                .color(egui::Color32::from_rgb(
+                                                                    240, 90, 90,
+                                                                )),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        delete_id = Some(e.id);
+                                                    }
+                                                    if ui.small_button("отмена").clicked() {
+                                                        confirm_id = Some(0); // сброс
+                                                    }
+                                                } else if ui.small_button("Удалить").clicked() {
+                                                    confirm_id = Some(e.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                                if scroll_target == Some(e.id) {
+                                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                                    scrolled = true;
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                        if shown == 0 && !filter.is_empty() {
+                            ui.add_space(30.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("ничего не найдено")
+                                        .color(egui::Color32::GRAY),
+                                );
+                            });
+                        }
+                    });
+
+                if scrolled {
+                    self.scroll_to = None;
+                }
+                if let Some(target) = jump_to {
+                    self.scroll_to = Some(target);
+                    self.filter.clear();
+                }
+                if let Some(text) = copy_req {
+                    let _ = paste::copy_only(&text);
+                    self.paste_log = "скопировано в буфер".into();
+                }
+                if edit_done {
+                    self.links_dirty = true;
+                    ctx.request_repaint();
+                    self.journal_dirty = true;
+                }
+                if let Some(cid) = confirm_id {
+                    self.confirm_delete = if cid == 0 { None } else { Some(cid) };
+                }
+                if let Some(did) = delete_id {
+                    self.entries.retain(|e| e.id != did);
+                    self.links_dirty = true;
+                    self.graph_dirty = true;
+                    self.confirm_delete = None;
+                    self.journal_dirty = true;
+                    self.paste_log = "запись удалена".into();
+                }
+            });
+    }
+}
+
+fn cli_test(path: &str) -> i32 {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("read: {e}");
+            return 1;
+        }
+    };
+    let pcm = match audio::decode_to_16k(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("decode: {e}");
+            return 1;
+        }
+    };
+    eprintln!(
+        "decoded {} samples ({:.1}s)",
+        pcm.len(),
+        pcm.len() as f32 / 16000.0
+    );
+    let engine = match AsrEngine::load() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return 1;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    match engine.transcribe(&pcm, "ru", &[]) {
+        Ok(text) => {
+            eprintln!("time: {:.2}s", t0.elapsed().as_secs_f32());
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("asr: {e}");
+            1
+        }
+    }
+}
+
+fn cli_test_bot() -> i32 {
+    let cfg = load_config();
+    if cfg.telegram_token.trim().is_empty() {
+        eprintln!("токен пуст в конфиге");
+        return 1;
+    }
+    let mut bot = telegram::TelegramBot::new(&cfg.telegram_token);
+    eprintln!("delete_webhook…");
+    bot.delete_webhook();
+    eprintln!("poll (до 30 сек ожидания)…");
+    let t0 = std::time::Instant::now();
+    match bot.poll() {
+        Ok(updates) => {
+            eprintln!(
+                "OK за {:.1}s: {} обновлений",
+                t0.elapsed().as_secs_f32(),
+                updates.len()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("ОШИБКА за {:.1}s: {e}", t0.elapsed().as_secs_f32());
+            1
+        }
+    }
+}
+
+/// Единственный экземпляр: именованный мьютекс.
+#[cfg(windows)]
+fn single_instance_guard() -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::CreateMutexExW;
+    let name: Vec<u16> = "Local\\ReshVoiceSingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h = unsafe { CreateMutexExW(std::ptr::null(), name.as_ptr(), 0, 0) };
+    if h.is_null() {
+        return true; // не смогли проверить — не блокируем
+    }
+    // ERROR_ALREADY_EXISTS = 183
+    unsafe { GetLastError() != 183 }
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    // CLI-режимы: цепляемся к родительской консоли (при windows subsystem её нет)
+    let is_cli = args.len() >= 2 && (args[1] == "--test" || args[1] == "--test-bot");
+    if is_cli {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::AttachConsole;
+            AttachConsole(0xFFFFFFFF); // ATTACH_PARENT_PROCESS
+        }
+    }
+    if args.len() >= 3 && args[1] == "--test" {
+        std::process::exit(cli_test(&args[2]));
+    }
+    if args.len() >= 2 && args[1] == "--test-bot" {
+        std::process::exit(cli_test_bot());
+    }
+    if !single_instance_guard() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION};
+        let text: Vec<u16> = "Resh Voice уже запущен — ищите иконку в трее."
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title: Vec<u16> = "Resh Voice"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_ICONINFORMATION,
+            );
+        }
+        std::process::exit(0);
+    }
+    // паники в фоновых потоках иначе умирают молча — пишем в лог
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_line(&format!("PANIC: {info}"));
+        default_hook(info);
+    }));
+    log_line("запуск приложения");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Resh Voice — голосовой ввод")
+            .with_min_inner_size([740.0, 500.0])
+            .with_inner_size([920.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native("resh-voice", options, Box::new(|cc| {
+        Ok(Box::new(App::new(cc)))
+    }))
+}
