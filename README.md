@@ -29,7 +29,7 @@ Cloud speech services (Google, Yandex) send your voice to third parties and char
 - Search, edit, delete, copy entries.
 - **JSON export/import** — migration between machines with content-based deduplication.
 - **Automatic links between entries** — a pure-Rust lexical engine (character trigrams + token overlap): catches Russian/Ukrainian morphology with zero neural networks, zero weight, instant results. Linking threshold is adjustable.
-- **Optional semantic model** — downloadable neural embeddings (~120 MB) that also link synonyms and rephrasing; enabled in settings.
+- **Optional semantic model** — downloadable neural embeddings (~250 MB, fp16 multilingual MiniLM + ONNX Runtime) that also link synonyms and rephrasing; enabled in settings.
 - **Obsidian-style link graph**: force-directed layout, wheel/`+`/`−` zoom, map panning, entry card floating over the graph. Manual links are created by clicks and are never removed by recomputation; automatic ones can be hidden permanently.
 
 ### Other
@@ -124,6 +124,7 @@ Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-jou
 - Поиск по расшифровкам, редактирование, удаление, копирование.
 - **Экспорт/импорт** в JSON — перенос между компьютерами с дедупликацией по содержимому.
 - **Автоматические связи между записями** — лексический движок на чистом Rust (символьные триграммы + токенное пересечение): ловит русскую/украинскую морфологию («молоко/молока/молоком») без нейросетей, весит ноль и работает мгновенно. Порог связывания настраивается ползунком.
+- **Опциональная семантическая модель** — докачиваемые нейросетевые эмбеддинги (~250 МБ: fp16 multilingual MiniLM + ONNX Runtime), связывающие ещё и синонимы и перефразирования; включается галочкой в настройках, работает полностью локально.
 - **Граф связей в стиле Obsidian**: физическая раскладка (force-directed), масштабирование колесом/`+`/`−`, перетаскивание карты, всплывающая карточка записи поверх графа. Ручные связи создаются кликами и не удаляются пересчётом никогда; автоматические можно скрывать — они не воскресают.
 
 ### Прочее

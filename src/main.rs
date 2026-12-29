@@ -1257,14 +1257,14 @@ impl App {
         }
     }
 
-    /// Запуск фоновой загрузки семантической модели (скачивает ~118 МБ при первом включении).
+    /// Запуск фоновой загрузки семантической модели (скачивает ~250 МБ при первом включении).
     fn start_semantic(&mut self, ctx: &egui::Context) {
         if self.sem_rx.is_some() || self.sem_model.is_some() {
             return;
         }
         let (tx, rx) = channel();
         self.sem_rx = Some(rx);
-        self.sem_state = semantic::SemState::Loading;
+        self.sem_state = semantic::SemState::Loading(None);
         semantic::spawn_model_loader(tx, ctx.clone());
     }
 
@@ -1440,6 +1440,9 @@ impl eframe::App for App {
         if let Some(rx) = &self.sem_rx {
             if let Ok(msg) = rx.try_recv() {
                 match msg {
+                    semantic::SemMsg::Progress(pct) => {
+                        self.sem_state = semantic::SemState::Loading(Some(pct));
+                    }
                     semantic::SemMsg::Ready(model) => {
                         self.sem_model = Some(model);
                         self.sem_state = semantic::SemState::Ready;
@@ -2102,9 +2105,13 @@ impl eframe::App for App {
                                     save_config(&self.cfg);
                                 }
                                 match &self.sem_state {
-                                    semantic::SemState::Loading => {
+                                    semantic::SemState::Loading(pct) => {
                                         ui.spinner();
-                                        ui.label(egui::RichText::new("модель загружается (~118 МБ при первом включении)…").small().weak());
+                                        let text = match pct {
+                                            Some(p) => format!("скачивание модели: {p}%"),
+                                            None => "подготовка модели…".to_string(),
+                                        };
+                                        ui.label(egui::RichText::new(text).small().weak());
                                     }
                                     semantic::SemState::Ready => {
                                         ui.label(egui::RichText::new("модель готова").small());
@@ -2124,7 +2131,8 @@ impl eframe::App for App {
                             }
                             ui.label(egui::RichText::new(
                                 "Нейросетевая модель эмбеддингов связывает записи по смыслу,\n\
-                                даже если слова разные (синонимы, перефразирование). Скачивается один раз."
+                                даже если слова разные (синонимы, перефразирование).\n\
+                                Скачивается один раз (~250 МБ) и работает полностью локально."
                             ).small().weak());
                         });
 
