@@ -469,6 +469,11 @@ struct App {
     graph_pos: std::collections::HashMap<u64, egui::Pos2>,
     graph_vel: std::collections::HashMap<u64, egui::Vec2>,
     graph_drag: Option<u64>,
+    /// протягивание связи shift+drag: от какого узла тянем линию
+    link_drag_from: Option<u64>,
+    /// поиск второй записи для связи: исходный узел
+    link_search_src: Option<u64>,
+    link_search_q: String,
     graph_dirty: bool,
     graph_zoom: f32,
     graph_pan: egui::Vec2,
@@ -810,6 +815,9 @@ impl App {
             graph_pos: std::collections::HashMap::new(),
             graph_vel: std::collections::HashMap::new(),
             graph_drag: None,
+            link_drag_from: None,
+            link_search_src: None,
+            link_search_q: String::new(),
             graph_dirty: true,
             graph_zoom: 1.0,
             graph_pan: egui::Vec2::ZERO,
@@ -921,7 +929,8 @@ impl App {
                 });
             }
             let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
-            let k: f32 = 130.0;
+            let k: f32 = 175.0;
+            let rest: f32 = 150.0;
             let mut temp = 60.0f32;
             let edges3: Vec<(u64, u64, f32)> = edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
             for _ in 0..180 {
@@ -951,7 +960,8 @@ impl App {
                     let pb = self.graph_pos[&b];
                     let delta = pa - pb;
                     let dist = delta.length().max(1.0);
-                    let force = dist * dist / k * (0.4 + score);
+                    // линейная пружина с длиной покоя: не даёт узлам схлопнуться в точку
+                    let force = (dist - rest) * 2.2 * (0.4 + score * 0.6);
                     let v = delta / dist * force;
                     *disp.get_mut(&a).unwrap() -= v;
                     *disp.get_mut(&b).unwrap() += v;
@@ -1023,7 +1033,8 @@ impl App {
                 let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
                 let edges3: Vec<(u64, u64, f32)> =
                     edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
-                let k: f32 = 130.0;
+                let k: f32 = 175.0;
+                let rest: f32 = 150.0;
                 for _ in 0..2 {
                     let mut disp: std::collections::HashMap<u64, egui::Vec2> =
                         ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
@@ -1051,7 +1062,7 @@ impl App {
                         let pb = self.graph_pos[&b];
                         let delta = pa - pb;
                         let dist = delta.length().max(1.0);
-                        let force = dist * dist / k * (0.4 + score);
+                        let force = (dist - rest) * 2.2 * (0.4 + score * 0.6);
                         let v = delta / dist * force;
                         *disp.get_mut(&a).unwrap() -= v;
                         *disp.get_mut(&b).unwrap() += v;
@@ -1061,7 +1072,7 @@ impl App {
                             self.graph_vel.insert(*id, egui::Vec2::ZERO);
                             continue;
                         }
-                        let grav = self.graph_pos[id].to_vec2() * -0.03;
+                        let grav = self.graph_pos[id].to_vec2() * -0.008;
                         let force = disp[id] + grav;
                         let mut vel = (self.graph_vel.get(id).copied().unwrap_or(egui::Vec2::ZERO)
                             + force * 0.012)
@@ -1130,6 +1141,9 @@ impl App {
             let linking = self.link_from;
             let mut clicked: Option<u64> = None;
             let mut dragged_now: Option<u64> = None;
+            let mut menu_link_search: Option<u64> = None;
+            let mut menu_delete: Option<u64> = None;
+            let shift_down = ui.input(|i| i.modifiers.shift);
             for (id, ts, snippet) in &nodes {
                 let Some(&pos) = self.graph_pos.get(id) else { continue };
                 let center_px = to_screen(pos);
@@ -1147,16 +1161,31 @@ impl App {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if node_resp.dragged() {
-                    // узел следует за указателем; физика тянет соседей за ним
-                    dragged_now = Some(*id);
-                    if let Some(ptr) = node_resp.interact_pointer_pos() {
-                        let world = mid + (ptr - center) / fit;
-                        self.graph_pos.insert(*id, world);
-                        self.graph_vel.insert(*id, node_resp.drag_delta() / fit);
+                    if shift_down {
+                        // shift+drag: протягиваем линию связи, узел не двигаем
+                        self.link_drag_from = Some(*id);
+                    } else {
+                        // узел следует за указателем; физика тянет соседей за ним
+                        dragged_now = Some(*id);
+                        if let Some(ptr) = node_resp.interact_pointer_pos() {
+                            let world = mid + (ptr - center) / fit;
+                            self.graph_pos.insert(*id, world);
+                            self.graph_vel.insert(*id, node_resp.drag_delta() / fit);
+                        }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     ui.ctx().request_repaint();
                 }
+                node_resp.context_menu(|ui| {
+                    if ui.button("Добавить связь…").clicked() {
+                        menu_link_search = Some(*id);
+                        ui.close_menu();
+                    }
+                    if ui.button("Удалить запись").clicked() {
+                        menu_delete = Some(*id);
+                        ui.close_menu();
+                    }
+                });
                 if node_resp.clicked() {
                     clicked = Some(*id);
                 }
@@ -1203,8 +1232,68 @@ impl App {
 
             self.graph_drag = dragged_now;
             // продолжаем анимацию, пока узлы движутся или что-то тянут
-            if max_speed > 0.12 || dragged_now.is_some() {
+            if max_speed > 0.12 || dragged_now.is_some() || self.link_drag_from.is_some() {
                 ui.ctx().request_repaint();
+            }
+
+            // протягивание связи: линия от узла к курсору, отпускание над целью создаёт связь
+            if let Some(src) = self.link_drag_from {
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                if let (true, Some(&ps)) = (primary_down, self.graph_pos.get(&src)) {
+                    if let Some(ptr) = ui.input(|i| i.pointer.latest_pos()) {
+                        painter.line_segment(
+                            [to_screen(ps), ptr],
+                            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 220, 130)),
+                        );
+                    }
+                }
+                if !primary_down {
+                    self.link_drag_from = None;
+                    if src != 0 {
+                        // ищем узел под точкой отпускания
+                        if let Some(ptr) = ui.input(|i| i.pointer.latest_pos()) {
+                            let mut target: Option<u64> = None;
+                            for (nid, _, _) in &nodes {
+                                if *nid == src {
+                                    continue;
+                                }
+                                if let Some(&pp) = self.graph_pos.get(nid) {
+                                    let d = deg.get(nid).copied().unwrap_or(0);
+                                    let radius = if d > 0 {
+                                        7.0 + (d as f32).min(8.0) * 1.6
+                                    } else {
+                                        4.5
+                                    };
+                                    if to_screen(pp).distance(ptr) <= radius + 10.0 {
+                                        target = Some(*nid);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(hit) = target {
+                                let key = pair_key(src, hit);
+                                if !self.manual_links.contains(&key) {
+                                    self.manual_links.push(key);
+                                }
+                                self.hidden_links.retain(|&x| x != key);
+                                self.graph_dirty = false;
+                                save_links_file(&LinksFile {
+                                    manual: self.manual_links.clone(),
+                                    hidden: self.hidden_links.clone(),
+                                });
+                                self.paste_log = "связь создана".into();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(src) = menu_link_search {
+                self.link_search_src = Some(src);
+                self.link_search_q.clear();
+            }
+            if let Some(did) = menu_delete {
+                self.confirm_delete = Some(did);
             }
 
             if let Some(hit) = clicked {
@@ -1332,6 +1421,113 @@ impl App {
         }
 
         // применяем действия вне заимствований
+            // --- окно поиска второй записи для связи ---
+            if let Some(src) = self.link_search_src {
+                let mut close = false;
+                let mut picked: Option<u64> = None;
+                egui::Window::new("Новая связь")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(340.0);
+                        let src_text = self
+                            .entries
+                            .iter()
+                            .find(|e| e.id == src)
+                            .map(|e| e.text.chars().take(60).collect::<String>())
+                            .unwrap_or_default();
+                        ui.label(egui::RichText::new(format!("От: {src_text}…")).small().weak());
+                        let edit = egui::TextEdit::singleline(&mut self.link_search_q)
+                            .hint_text("начните писать текст записи…")
+                            .desired_width(f32::INFINITY);
+                        let r = ui.add(edit);
+                        r.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                        ui.add_space(4.0);
+                        let q = self.link_search_q.to_lowercase();
+                        let mut shown = 0;
+                        for e in self.entries.iter() {
+                            if e.id == src || shown >= 8 {
+                                continue;
+                            }
+                            if !q.is_empty() && !e.text.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            let snippet: String = e.text.chars().take(80).collect();
+                            if ui
+                                .selectable_label(false, snippet)
+                                .on_hover_text("связать с этой записью")
+                                .clicked()
+                            {
+                                picked = Some(e.id);
+                            }
+                            shown += 1;
+                        }
+                        if shown == 0 {
+                            ui.weak("ничего не найдено");
+                        }
+                    });
+                if let Some(hit) = picked {
+                    let key = pair_key(src, hit);
+                    if !self.manual_links.contains(&key) {
+                        self.manual_links.push(key);
+                    }
+                    self.hidden_links.retain(|&x| x != key);
+                    save_links_file(&LinksFile {
+                        manual: self.manual_links.clone(),
+                        hidden: self.hidden_links.clone(),
+                    });
+                    self.paste_log = "связь создана".into();
+                    close = true;
+                }
+                if close {
+                    self.link_search_src = None;
+                    self.link_search_q.clear();
+                }
+            }
+
+            // --- подтверждение удаления записи из графа ---
+            if let Some(did) = self.confirm_delete {
+                if self.entries.iter().any(|e| e.id == did) {
+                    let mut cancel = false;
+                    let mut really = false;
+                    egui::Window::new("Удалить запись?")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .show(ui.ctx(), |ui| {
+                            ui.label("Запись будет удалена безвозвратно.");
+                            ui.horizontal(|ui| {
+                                if ui.button("Удалить").clicked() {
+                                    really = true;
+                                }
+                                if ui.button("Отмена").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                    if really {
+                        self.entries.retain(|e| e.id != did);
+                        if self.graph_selected == Some(did) {
+                            self.graph_selected = None;
+                        }
+                        self.links_dirty = true;
+                        self.graph_dirty = true;
+                        self.journal_dirty = true;
+                        self.confirm_delete = None;
+                        self.paste_log = "запись удалена".into();
+                    }
+                    if cancel {
+                        self.confirm_delete = None;
+                    }
+                } else {
+                    self.confirm_delete = None;
+                }
+            }
+
         if close_panel {
             self.graph_selected = None;
             self.link_from = None;
