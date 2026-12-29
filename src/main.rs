@@ -467,6 +467,8 @@ struct App {
     scroll_to: Option<u64>,
     view_graph: bool,
     graph_pos: std::collections::HashMap<u64, egui::Pos2>,
+    graph_vel: std::collections::HashMap<u64, egui::Vec2>,
+    graph_drag: Option<u64>,
     graph_dirty: bool,
     graph_zoom: f32,
     graph_pan: egui::Vec2,
@@ -806,6 +808,8 @@ impl App {
             scroll_to: None,
             view_graph: false,
             graph_pos: std::collections::HashMap::new(),
+            graph_vel: std::collections::HashMap::new(),
+            graph_drag: None,
             graph_dirty: true,
             graph_zoom: 1.0,
             graph_pan: egui::Vec2::ZERO,
@@ -1012,6 +1016,67 @@ impl App {
                     });
                 });
 
+            // --- живая физика (как vis-network): узлы отталкиваются, связи пружинят,
+            // перетаскиваемый узел тянет соседей за собой ---
+            let mut max_speed = 0.0f32;
+            {
+                let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
+                let edges3: Vec<(u64, u64, f32)> =
+                    edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
+                let k: f32 = 130.0;
+                for _ in 0..2 {
+                    let mut disp: std::collections::HashMap<u64, egui::Vec2> =
+                        ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
+                    for i in 0..ids.len() {
+                        for j in (i + 1)..ids.len() {
+                            let pa = self.graph_pos[&ids[i]];
+                            let pb = self.graph_pos[&ids[j]];
+                            let mut delta = pa - pb;
+                            let mut dist = delta.length();
+                            if dist < 1.0 {
+                                delta = egui::vec2(0.5, 0.5);
+                                dist = 1.0;
+                            }
+                            let force = k * k / dist;
+                            let v = delta / dist * force;
+                            *disp.get_mut(&ids[i]).unwrap() += v;
+                            *disp.get_mut(&ids[j]).unwrap() -= v;
+                        }
+                    }
+                    for &(a, b, score) in &edges3 {
+                        if !self.graph_pos.contains_key(&a) || !self.graph_pos.contains_key(&b) {
+                            continue;
+                        }
+                        let pa = self.graph_pos[&a];
+                        let pb = self.graph_pos[&b];
+                        let delta = pa - pb;
+                        let dist = delta.length().max(1.0);
+                        let force = dist * dist / k * (0.4 + score);
+                        let v = delta / dist * force;
+                        *disp.get_mut(&a).unwrap() -= v;
+                        *disp.get_mut(&b).unwrap() += v;
+                    }
+                    for id in &ids {
+                        if self.graph_drag == Some(*id) {
+                            self.graph_vel.insert(*id, egui::Vec2::ZERO);
+                            continue;
+                        }
+                        let grav = self.graph_pos[id].to_vec2() * -0.03;
+                        let force = disp[id] + grav;
+                        let mut vel = (self.graph_vel.get(id).copied().unwrap_or(egui::Vec2::ZERO)
+                            + force * 0.012)
+                            * 0.82;
+                        if vel.length() > 14.0 {
+                            vel = vel / vel.length() * 14.0;
+                        }
+                        self.graph_vel.insert(*id, vel);
+                        let p = self.graph_pos[id] + vel;
+                        self.graph_pos.insert(*id, p);
+                        max_speed = max_speed.max(vel.length());
+                    }
+                }
+            }
+
             // fit раскладки в экран
             let mut min = egui::pos2(f32::MAX, f32::MAX);
             let mut max = egui::pos2(f32::MIN, f32::MIN);
@@ -1064,6 +1129,7 @@ impl App {
             let selected = self.graph_selected;
             let linking = self.link_from;
             let mut clicked: Option<u64> = None;
+            let mut dragged_now: Option<u64> = None;
             for (id, ts, snippet) in &nodes {
                 let Some(&pos) = self.graph_pos.get(id) else { continue };
                 let center_px = to_screen(pos);
@@ -1073,9 +1139,24 @@ impl App {
                     center_px,
                     egui::vec2(radius * 2.0 + 6.0, radius * 2.0 + 6.0),
                 );
-                let node_resp =
-                    ui.interact(node_rect, ui.id().with(("node", id)), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let node_resp = ui
+                    .interact(
+                        node_rect,
+                        ui.id().with(("node", id)),
+                        egui::Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if node_resp.dragged() {
+                    // узел следует за указателем; физика тянет соседей за ним
+                    dragged_now = Some(*id);
+                    if let Some(ptr) = node_resp.interact_pointer_pos() {
+                        let world = mid + (ptr - center) / fit;
+                        self.graph_pos.insert(*id, world);
+                        self.graph_vel.insert(*id, node_resp.drag_delta() / fit);
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                }
                 if node_resp.clicked() {
                     clicked = Some(*id);
                 }
@@ -1118,6 +1199,12 @@ impl App {
                         );
                     });
                 }
+            }
+
+            self.graph_drag = dragged_now;
+            // продолжаем анимацию, пока узлы движутся или что-то тянут
+            if max_speed > 0.12 || dragged_now.is_some() {
+                ui.ctx().request_repaint();
             }
 
             if let Some(hit) = clicked {
@@ -1805,12 +1892,22 @@ impl eframe::App for App {
                     self.show_journal();
                 }
                 let unread = self.unread_news();
-                let news_label = if unread > 0 {
-                    format!("Новости ({unread})")
-                } else {
-                    "Новости".to_string()
-                };
-                if ui.selectable_label(self.show_news, news_label).clicked() {
+                let news_resp = ui.selectable_label(self.show_news, "Новости");
+                if unread > 0 {
+                    // заметный красный бейдж со счётчиком поверх правого края вкладки
+                    let c = news_resp.rect.right_center() + egui::vec2(3.0, -7.0);
+                    let txt = format!("{unread}");
+                    let r = if unread > 9 { 10.0 } else { 8.0 };
+                    ui.painter().circle_filled(c, r, egui::Color32::from_rgb(214, 48, 49));
+                    ui.painter().text(
+                        c,
+                        egui::Align2::CENTER_CENTER,
+                        txt,
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if news_resp.clicked() {
                     self.show_journal();
                     self.show_news = true;
                     self.refresh_news(ctx);
