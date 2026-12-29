@@ -231,7 +231,12 @@ fn load_journal(key: Option<&[u8; 32]>, pin_set: bool) -> Vec<Entry> {
     } else {
         data
     };
-    serde_json::from_slice(&json).unwrap_or_default()
+    let mut entries: Vec<Entry> = serde_json::from_slice(&json).unwrap_or_default();
+    // миграция 0.8.0: у записи может быть только одна метка — лишние отбрасываем
+    for e in &mut entries {
+        e.tags.truncate(1);
+    }
+    entries
 }
 
 // ---------- journal entries ----------
@@ -1367,50 +1372,44 @@ impl App {
         }
         let all_tags: Vec<String> =
             tag_counts(&self.entries).into_iter().map(|(t, _)| t).collect();
-        let quick = recent_tags(&self.entries, 4);
         let tag_colors = self.cfg.tag_colors.clone();
+        let cur_tag: Option<String> = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.tags.first().cloned());
         let mut close = false;
+        let mut assign: Option<String> = None;
+        let mut unassign = false;
         let modal = egui::Modal::new("tag_dialog".into()).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading("Метки записи");
+            ui.vertical_centered(|ui| {
+                ui.heading("Метка записи");
+            });
             let snippet: String = {
                 let e = self.entries.iter().find(|e| e.id == id).unwrap();
                 e.text.chars().take(110).collect()
             };
-            ui.label(egui::RichText::new(snippet).small().weak());
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(snippet).small().weak());
+            });
             ui.add_space(6.0);
 
-            // текущие метки записи — клик по × отвязывает
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
-                let mut removed: Vec<String> = Vec::new();
-                if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-                    if e.tags.is_empty() {
-                        ui.weak("меток пока нет");
-                    }
-                    for tag in e.tags.clone() {
-                        let c = tag_color(&tag, &tag_colors);
-                        if ui
-                            .add(tag_chip(format!("{tag}  ×"), c, 13.0))
-                            .on_hover_text("отвязать метку от записи")
-                            .clicked()
-                        {
-                            removed.push(tag);
-                        }
-                    }
-                    for t in removed {
-                        e.tags.retain(|x| x != &t);
-                        self.journal_dirty = true;
-                    }
-                }
-            });
-            ui.add_space(8.0);
+            // у записи всегда не больше одной метки — показываем текущую, если есть
+            if let Some(t) = &cur_tag {
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak("сейчас:");
+                        ui.add(tag_chip(t.clone(), tag_color(t, &tag_colors), 13.0));
+                    });
+                });
+                ui.add_space(4.0);
+            }
             ui.separator();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
-            // создание / привязка
-            let mut add: Option<String> = None;
-            ui.horizontal(|ui| {
+            // ввод по центру: новая метка или имя существующей
+            ui.vertical_centered(|ui| {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.tag_input)
                         .desired_width(285.0)
@@ -1425,118 +1424,123 @@ impl App {
                 if commit {
                     let t = norm_tag(&self.tag_input);
                     if !t.is_empty() {
-                        add = Some(t);
+                        assign = Some(t);
                     }
                 }
             });
             ui.add_space(2.0);
-            emoji_picker_row(ui, &mut self.tag_input);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(egui::RichText::new("цвет новой метки:").small().weak());
-                for i in 0..TAG_PALETTE_HUES.len() as u8 {
-                    let (rect, sw) = ui.allocate_exact_size(
-                        egui::vec2(20.0, 20.0),
-                        egui::Sense::click(),
-                    );
-                    ui.painter().circle_filled(rect.center(), 7.0, palette_color(i));
-                    if self.tag_color_pick == i {
-                        ui.painter().circle_stroke(
-                            rect.center(),
-                            9.0,
-                            egui::Stroke::new(1.8, ui.visuals().text_color()),
+            ui.vertical_centered(|ui| {
+                emoji_picker_row(ui, &mut self.tag_input);
+            });
+            ui.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(egui::RichText::new("цвет:").small().weak());
+                    for i in 0..TAG_PALETTE_HUES.len() as u8 {
+                        let (rect, sw) = ui.allocate_exact_size(
+                            egui::vec2(20.0, 20.0),
+                            egui::Sense::click(),
                         );
+                        ui.painter().circle_filled(rect.center(), 7.0, palette_color(i));
+                        if self.tag_color_pick == i {
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                9.0,
+                                egui::Stroke::new(1.8, ui.visuals().text_color()),
+                            );
+                        }
+                        if sw.clicked() {
+                            self.tag_color_pick = i;
+                            self.tag_focus_pending = true;
+                        }
+                        sw.on_hover_text("выбрать этот цвет для создаваемой метки");
                     }
-                    if sw.clicked() {
-                        self.tag_color_pick = i;
-                        self.tag_focus_pending = true;
-                    }
-                    sw.on_hover_text("выбрать этот цвет для создаваемой метки");
-                }
+                });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
+
+            // существующие метки — клик сразу назначает её записи и закрывает диалог
             let q = norm_tag(&self.tag_input);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
-                let mut suggest: Vec<String> = Vec::new();
-                if q.is_empty() {
-                    for t in &quick {
-                        suggest.push(t.clone());
-                    }
+            let mut suggest: Vec<String> = Vec::new();
+            for t in &all_tags {
+                if !q.is_empty() && !t.contains(&q) {
+                    continue;
                 }
-                for t in &all_tags {
-                    if !q.is_empty() && !t.contains(&q) { continue; }
-                    if !suggest.contains(t) {
-                        suggest.push(t.clone());
-                    }
+                if Some(t) != cur_tag.as_ref() && !suggest.contains(t) {
+                    suggest.push(t.clone());
                 }
-                let cur: Vec<String> = self
-                    .entries
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map(|e| e.tags.clone())
-                    .unwrap_or_default();
-                let mut shown = 0;
-                for t in suggest {
-                    if shown >= 8 { break; }
-                    if cur.contains(&t) { continue; }
-                    let c = tag_color(&t, &tag_colors);
-                    if ui
-                        .add(tag_chip(t.clone(), c, 13.0))
-                        .clicked()
-                    {
-                        add = Some(t);
-                    }
-                    shown += 1;
+                if suggest.len() >= 8 {
+                    break;
                 }
-            });
-            if let Some(t) = add {
-                let is_new = !all_tags.contains(&t);
-                if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-                    if !e.tags.contains(&t) {
-                        e.tags.push(t.clone());
-                        self.journal_dirty = true;
-                    }
-                }
-                if is_new {
-                    self.cfg.tag_colors.insert(t, self.tag_color_pick);
-                    save_config(&self.cfg);
-                    self.tag_color_pick =
-                        (self.tag_color_pick + 1) % TAG_PALETTE_HUES.len() as u8;
-                }
-                self.tag_input.clear();
-                self.tag_focus_pending = true;
             }
-            ui.add_space(8.0);
-            let label = if norm_tag(&self.tag_input).is_empty() {
-                "Готово".to_string()
+            if !suggest.is_empty() {
+                ui.weak("назначить существующую:");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
+                    for t in suggest {
+                        let c = tag_color(&t, &tag_colors);
+                        if ui.add(tag_chip(t.clone(), c, 13.0)).clicked() {
+                            assign = Some(t);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            // кнопки по центру: убрать / отмена / назначить
+            let input_tag = norm_tag(&self.tag_input);
+            let primary = if input_tag.is_empty() {
+                None
+            } else if all_tags.contains(&input_tag) {
+                Some(format!("Назначить «{input_tag}»"))
             } else {
-                format!("Создать «{}» и закрыть", norm_tag(&self.tag_input))
+                Some(format!("Создать «{input_tag}»"))
             };
-            centered_row(ui, &[&label], |ui| {
-                if ui.button(&label).clicked() {
+            let mut texts: Vec<&str> = Vec::new();
+            if cur_tag.is_some() {
+                texts.push("Убрать метку");
+            }
+            texts.push("Отмена");
+            if let Some(pr) = &primary {
+                texts.push(pr.as_str());
+            }
+            centered_row(ui, &texts, |ui| {
+                if cur_tag.is_some() && ui.button("Убрать метку").clicked() {
+                    unassign = true;
+                }
+                if ui.button("Отмена").clicked() {
                     close = true;
+                }
+                if let Some(pr) = &primary {
+                    if ui.add(appearance::primary(pr)).clicked() {
+                        assign = Some(input_tag.clone());
+                    }
                 }
             });
         });
-        if close || modal.should_close() {
-            // «Готово» с непустым полем — сначала создаём/привязываем введённую метку
-            let t = norm_tag(&self.tag_input);
-            if close && !t.is_empty() {
-                let is_new = !all_tags.contains(&t);
-                if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-                    if !e.tags.contains(&t) {
-                        e.tags.push(t.clone());
-                        self.journal_dirty = true;
-                    }
-                }
-                if is_new {
-                    self.cfg.tag_colors.insert(t, self.tag_color_pick);
-                    save_config(&self.cfg);
-                    self.tag_color_pick =
-                        (self.tag_color_pick + 1) % TAG_PALETTE_HUES.len() as u8;
-                }
+        if let Some(t) = assign {
+            // единственная метка записи: заменяем, а не добавляем
+            let is_new = !all_tags.contains(&t);
+            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                e.tags = vec![t.clone()];
+                self.journal_dirty = true;
             }
+            if is_new {
+                self.cfg.tag_colors.insert(t, self.tag_color_pick);
+                save_config(&self.cfg);
+                self.tag_color_pick =
+                    (self.tag_color_pick + 1) % TAG_PALETTE_HUES.len() as u8;
+            }
+            close = true;
+        }
+        if unassign {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                e.tags.clear();
+                self.journal_dirty = true;
+            }
+            close = true;
+        }
+        if close || modal.should_close() {
             self.tag_input_for = None;
             self.tag_input.clear();
             ctx.request_repaint();
@@ -2468,6 +2472,19 @@ impl App {
                 }
                 if is_sel || is_src {
                     painter.circle_stroke(center_px, radius + 3.0, egui::Stroke::new(2.0_f32, color));
+                }
+                // иконка метки внутри узла — эмодзи из начала имени метки
+                if let Some(ts) = tags {
+                    let icon = leading_emoji(&ts[0]);
+                    if !icon.is_empty() {
+                        painter.text(
+                            center_px,
+                            egui::Align2::CENTER_CENTER,
+                            icon,
+                            egui::FontId::proportional((radius * 1.1).max(9.0)),
+                            chip_text_color(color),
+                        );
+                    }
                 }
                 if hovered {
                     painter.circle_stroke(
@@ -3408,7 +3425,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("Новости");
-                        ui.weak("— здесь разработчик программы рассказывает об обновлениях и планах");
+                        ui.weak("— новости от разработчика");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let refreshing = self.news_rx.is_some();
                             if ui
@@ -4483,6 +4500,30 @@ impl eframe::App for App {
                                                 {
                                                     fav_toggles.push(e.id);
                                                 }
+                                                // метка записи — в правом верхнем углу перед звездой;
+                                                // без метки здесь же кнопка «+ метка» той же высоты
+                                                if !e.editing {
+                                                    if let Some(tag) = e.tags.first() {
+                                                        let c = tag_color(tag, &tag_colors);
+                                                        if ui
+                                                            .add(tag_chip(tag.clone(), c, 12.5))
+                                                            .on_hover_text("изменить метку")
+                                                            .clicked()
+                                                        {
+                                                            create_open = Some(e.id);
+                                                        }
+                                                    } else {
+                                                        let plus = ui.add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new("+ метка").size(12.5).weak(),
+                                                            )
+                                                            .corner_radius(9),
+                                                        );
+                                                        if plus.clicked() {
+                                                            create_open = Some(e.id);
+                                                        }
+                                                    }
+                                                }
                                             },
                                         );
                                     });
@@ -4500,33 +4541,6 @@ impl eframe::App for App {
                                             .wrap()
                                             .selectable(true),
                                         );
-                                    }
-                                    // метки записи: чипы, «+ метка» открывает диалог
-                                    if !e.editing {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
-                                            ui.spacing_mut().interact_size.y = 20.;
-                                            for tag in e.tags.clone() {
-                                                let c = tag_color(&tag, &tag_colors);
-                                                let chip = ui.add(tag_chip(&tag, c, 12.5));
-                                                if chip.clicked() {
-                                                    tag_filter_jump = Some(TagFilter::Tag(tag.clone()));
-                                                }
-                                                if chip.secondary_clicked() {
-                                                    tag_removes.push((e.id, tag.clone()));
-                                                }
-                                                chip.on_hover_text("клик — фильтр по метке · правый клик — отвязать");
-                                            }
-                                            let plus = ui.add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("+ метка").size(12.5).weak(),
-                                                )
-                                                .corner_radius(9),
-                                            );
-                                            if plus.clicked() {
-                                                create_open = Some(e.id);
-                                            }
-                                        });
                                     }
                                     let mut related = linker::links_of(&links, e.id);
                                     related.retain(|(id, _)| summaries.contains_key(id));
@@ -4646,7 +4660,7 @@ impl eframe::App for App {
                 }
                 if let Some(id) = create_open {
                     self.tag_input_for = Some(id);
-                    self.tag_pick_for = None;
+                    self.tag_input.clear();
                     self.tag_focus_pending = true;
                 }
                 if let Some(f) = tag_filter_jump {
