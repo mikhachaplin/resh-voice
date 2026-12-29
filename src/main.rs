@@ -5,6 +5,7 @@
 use eframe::egui;
 
 mod appearance;
+mod graph;
 mod audio;
 mod crypto;
 mod hotkey;
@@ -228,8 +229,85 @@ struct Entry {
     text: String,
     from: String,
     duration: u32,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    fav: bool,
     #[serde(skip)]
     editing: bool,
+}
+
+fn norm_tag(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+/// Цвет метки: детерминированный оттенок из хэша строки, читаемый на обеих темах.
+fn tag_color(tag: &str) -> egui::Color32 {
+    let mut h: u32 = 5381;
+    for b in tag.bytes() {
+        h = h.wrapping_mul(33).wrapping_add(b as u32);
+    }
+    let hue = (h % 360) as f32 / 360.0;
+    egui::ecolor::Hsva::new(hue, 0.52, 0.72, 1.0).into()
+}
+
+#[derive(Clone, PartialEq)]
+enum TagFilter {
+    All,
+    Inbox,
+    Fav,
+    Tagged,
+    Tag(String),
+}
+
+impl TagFilter {
+    fn matches(&self, e: &Entry) -> bool {
+        match self {
+            TagFilter::All => true,
+            TagFilter::Inbox => e.tags.is_empty() && !e.fav,
+            TagFilter::Fav => e.fav,
+            TagFilter::Tagged => !e.tags.is_empty() || e.fav,
+            TagFilter::Tag(t) => e.tags.iter().any(|x| x == t),
+        }
+    }
+    fn label(&self) -> String {
+        match self {
+            TagFilter::All => "Все".into(),
+            TagFilter::Inbox => "Входящие".into(),
+            TagFilter::Fav => "★ Избранное".into(),
+            TagFilter::Tagged => "Размеченные".into(),
+            TagFilter::Tag(t) => t.clone(),
+        }
+    }
+}
+
+fn tag_counts(entries: &[Entry]) -> Vec<(String, usize)> {
+    let mut m: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in entries {
+        for t in &e.tags {
+            *m.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
+fn recent_tags(entries: &[Entry], n: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut es: Vec<&Entry> = entries.iter().collect();
+    es.sort_by_key(|e| -e.ts);
+    for e in es {
+        for t in &e.tags {
+            if !out.contains(t) {
+                out.push(t.clone());
+                if out.len() >= n {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 // языки встроенной модели en-ru-uk.tzf
@@ -255,6 +333,10 @@ struct ExportEntry {
     text: String,
     from: String,
     duration: u32,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    fav: bool,
 }
 
 fn export_journal(entries: &[Entry]) -> Result<PathBuf, String> {
@@ -266,7 +348,7 @@ fn export_journal(entries: &[Entry]) -> Result<PathBuf, String> {
         .ok_or("отменено")?;
     let rows: Vec<ExportEntry> = entries
         .iter()
-        .map(|e| ExportEntry { ts: e.ts, text: e.text.clone(), from: e.from.clone(), duration: e.duration })
+        .map(|e| ExportEntry { ts: e.ts, text: e.text.clone(), from: e.from.clone(), duration: e.duration, tags: e.tags.clone(), fav: e.fav })
         .collect();
     let json = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| format!("запись: {e}"))?;
@@ -297,6 +379,8 @@ fn import_journal(entries: &mut Vec<Entry>, next_id: &mut u64) -> Result<(usize,
             text: row.text,
             from: row.from,
             duration: row.duration,
+            tags: row.tags,
+            fav: row.fav,
             editing: false,
         });
         *next_id += 1;
@@ -422,6 +506,15 @@ impl AsrEngine {
 
 use tray::TrayCmd;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingsPage {
+    General,
+    Dictation,
+    Telegram,
+    Journal,
+    Security,
+}
+
 struct App {
     cfg: Config,
     entries: Vec<Entry>,
@@ -457,6 +550,13 @@ struct App {
     window: tray::Window,
     filter: String,
     confirm_delete: Option<u64>,
+    expanded_links: std::collections::HashSet<u64>,
+    tag_filter: TagFilter,
+    graph_scope: TagFilter,
+    tag_input_for: Option<u64>,
+    tag_input: String,
+    tag_focus_pending: bool,
+    settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
     tg_check_msg: String,
@@ -467,7 +567,6 @@ struct App {
     scroll_to: Option<u64>,
     view_graph: bool,
     graph_pos: std::collections::HashMap<u64, egui::Pos2>,
-    graph_vel: std::collections::HashMap<u64, egui::Vec2>,
     graph_drag: Option<u64>,
     /// протягивание связи shift+drag: от какого узла тянем линию
     link_drag_from: Option<u64>,
@@ -477,6 +576,10 @@ struct App {
     graph_dirty: bool,
     graph_zoom: f32,
     graph_pan: egui::Vec2,
+    /// базовый масштаб «вписать в экран»; 0.0 = пересчитать один раз
+    graph_fit: f32,
+    /// центр раскладки на момент расчёта fit — заморожен, чтобы не уплывал при drag
+    graph_mid: egui::Pos2,
     manual_links: Vec<(u64, u64)>,
     hidden_links: Vec<(u64, u64)>,
     /// объединённые связи: (a, b, сила, ручная)
@@ -803,6 +906,13 @@ impl App {
             window,
             filter: String::new(),
             confirm_delete: None,
+            expanded_links: Default::default(),
+            tag_filter: TagFilter::All,
+            graph_scope: TagFilter::All,
+            tag_input_for: None,
+            tag_input: String::new(),
+            tag_focus_pending: false,
+            settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
             tg_check_msg: String::new(),
@@ -813,7 +923,6 @@ impl App {
             scroll_to: None,
             view_graph: false,
             graph_pos: std::collections::HashMap::new(),
-            graph_vel: std::collections::HashMap::new(),
             graph_drag: None,
             link_drag_from: None,
             link_search_src: None,
@@ -821,6 +930,8 @@ impl App {
             graph_dirty: true,
             graph_zoom: 1.0,
             graph_pan: egui::Vec2::ZERO,
+            graph_fit: 0.0,
+            graph_mid: egui::Pos2::ZERO,
             manual_links: lf.manual,
             hidden_links: lf.hidden,
             merged_links: Vec::new(),
@@ -849,8 +960,6 @@ impl App {
         app.check_updates(&cc.egui_ctx);
         if std::env::var("RESH_OPEN_GRAPH").is_ok() {
             app.view_graph = true;
-            app.locked = false;
-            app.show_pin_setup = false;
         }
         app.restart_pipeline();
         app
@@ -870,18 +979,69 @@ impl App {
         spawn_pipeline(self.cfg.clone(), tx, self.stop_flag.clone(), ctrl_rx);
     }
 
-    /// Экран графа связей: узлы — записи, рёбра — лексическая близость.
-    /// Клик по узлу открывает боковую панель с текстом и управлением связями.
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete else { return };
+        let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
+            self.confirm_delete = None;
+            return;
+        };
+        let mut delete = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new("delete_entry".into()).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Удалить запись?");
+            ui.add(egui::Label::new(entry.text.chars().take(160).collect::<String>()).wrap());
+            ui.separator();
+            ui.label("Запись и все её связи исчезнут из журнала. Отменить удаление нельзя.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                cancel = ui.button("Отмена").clicked();
+                delete = ui.add(egui::Button::new(
+                    egui::RichText::new("Удалить навсегда").color(egui::Color32::WHITE)
+                ).fill(egui::Color32::from_rgb(183, 45, 53))).clicked();
+            });
+        });
+        if delete {
+            self.entries.retain(|e| e.id != id);
+            self.manual_links.retain(|&(a, b)| a != id && b != id);
+            self.hidden_links.retain(|&(a, b)| a != id && b != id);
+            self.links.retain(|&(a, b, _)| a != id && b != id);
+            self.merged_links.retain(|&(a, b, _, _)| a != id && b != id);
+            save_links_file(&LinksFile {
+                manual: self.manual_links.clone(),
+                hidden: self.hidden_links.clone(),
+            });
+            self.expanded_links.remove(&id);
+            self.graph_selected = self.graph_selected.filter(|&x| x != id);
+            self.link_from = self.link_from.filter(|&x| x != id);
+            self.links_dirty = true;
+            self.graph_dirty = true;
+            self.journal_dirty = true;
+            self.paste_log = "запись удалена".into();
+        }
+        if delete || cancel || modal.should_close() {
+            self.confirm_delete = None;
+            ctx.request_repaint();
+        }
+    }
+
     fn render_graph(&mut self, ui: &mut egui::Ui) {
         const MAX_NODES: usize = 200;
 
+        let scope = self.graph_scope.clone();
         let nodes: Vec<(u64, i64, String)> = self
             .entries
             .iter()
+            .filter(|e| scope.matches(e))
             .take(MAX_NODES)
             .map(|e| (e.id, e.ts, e.text.chars().take(80).collect()))
             .collect();
         let visible: std::collections::HashSet<u64> = nodes.iter().map(|n| n.0).collect();
+        let first_tag: std::collections::HashMap<u64, String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.tags.first().map(|t| (e.id, t.clone())))
+            .collect();
         let edges: Vec<(u64, u64, f32, bool)> = self
             .merged_links
             .iter()
@@ -889,7 +1049,7 @@ impl App {
             .filter(|(a, b, _, _)| visible.contains(a) && visible.contains(b))
             .collect();
 
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.confirm_delete.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.link_from.take().is_none() && self.graph_selected.take().is_none() {
                 self.view_graph = false;
             }
@@ -913,6 +1073,43 @@ impl App {
                         } else {
                             ui.strong("Граф");
                             ui.weak(format!("{} записей · {} связей", nodes.len(), edges.len()));
+                            let counts = tag_counts(&self.entries);
+                            let cur = self.graph_scope.label();
+                            let mut picked: Option<TagFilter> = None;
+                            egui::ComboBox::from_id_salt("graph_scope")
+                                .selected_text(cur)
+                                .show_ui(ui, |ui| {
+                                    for (f, l) in [
+                                        (TagFilter::All, "Весь граф"),
+                                        (TagFilter::Tagged, "Только размеченные"),
+                                        (TagFilter::Inbox, "Без меток"),
+                                        (TagFilter::Fav, "★ Избранное"),
+                                    ] {
+                                        if ui.selectable_label(self.graph_scope == f, l).clicked() {
+                                            picked = Some(f);
+                                        }
+                                    }
+                                    if !counts.is_empty() {
+                                        ui.separator();
+                                        for (t, _) in counts.iter().take(12) {
+                                            if ui
+                                                .selectable_label(
+                                                    self.graph_scope == TagFilter::Tag(t.clone()),
+                                                    t,
+                                                )
+                                                .clicked()
+                                            {
+                                                picked = Some(TagFilter::Tag(t.clone()));
+                                            }
+                                        }
+                                    }
+                                });
+                            if let Some(f) = picked {
+                                if f != self.graph_scope {
+                                    self.graph_scope = f;
+                                    self.graph_fit = 0.0;
+                                }
+                            }
                         }
                     });
                 });
@@ -922,71 +1119,29 @@ impl App {
             return;
         }
 
-        // --- раскладка (та же физика FR) ---
-        let need_layout =
-            self.graph_dirty || nodes.iter().any(|n| !self.graph_pos.contains_key(&n.0));
-        if need_layout {
-            let n = nodes.len() as f32;
-            for (i, (id, _, _)) in nodes.iter().enumerate() {
-                self.graph_pos.entry(*id).or_insert_with(|| {
-                    let ang = (i as f32) / n * std::f32::consts::TAU;
-                    egui::pos2(ang.cos() * 200.0, ang.sin() * 200.0)
-                });
-            }
-            let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
-            let k: f32 = 250.0;
-            let rest: f32 = 195.0;
-            let mut temp = 60.0f32;
-            let edges3: Vec<(u64, u64, f32)> = edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
-            for _ in 0..180 {
-                let mut disp: std::collections::HashMap<u64, egui::Vec2> =
-                    ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
-                for i in 0..ids.len() {
-                    for j in (i + 1)..ids.len() {
-                        let pa = self.graph_pos[&ids[i]];
-                        let pb = self.graph_pos[&ids[j]];
-                        let mut delta = pa - pb;
-                        let mut dist = delta.length();
-                        if dist < 1.0 {
-                            // детерминированное псевдослучайное направление из хэша пары —
-                            // иначе совпавшие узлы толкают друг друга в одну сторону и не разъезжаются
-                            let h = ids[i]
-                                .wrapping_mul(2654435761)
-                                .wrapping_add(ids[j].wrapping_mul(40503));
-                            let ang = (h % 1024) as f32 / 1024.0 * std::f32::consts::TAU;
-                            delta = egui::vec2(ang.cos(), ang.sin());
-                            dist = 1.0;
-                        }
-                        let force = k * k / dist;
-                        let v = delta / dist * force;
-                        *disp.get_mut(&ids[i]).unwrap() += v;
-                        *disp.get_mut(&ids[j]).unwrap() -= v;
-                    }
-                }
-                for &(a, b, score) in &edges3 {
-                    if !self.graph_pos.contains_key(&a) || !self.graph_pos.contains_key(&b) {
-                        continue;
-                    }
-                    let pa = self.graph_pos[&a];
-                    let pb = self.graph_pos[&b];
-                    let delta = pa - pb;
-                    let dist = delta.length().max(1.0);
-                    // линейная пружина с длиной покоя: не даёт узлам схлопнуться в точку
-                    let force = (dist - rest) * 0.35 * (0.4 + score * 0.6);
-                    let v = delta / dist * force;
-                    *disp.get_mut(&a).unwrap() -= v;
-                    *disp.get_mut(&b).unwrap() += v;
-                }
-                for id in &ids {
-                    let d = disp[id];
-                    let len = d.length().max(0.01);
-                    let step = d / len * len.min(temp);
-                    let grav = self.graph_pos[id].to_vec2() * -0.015;
-                    self.graph_pos.insert(*id, self.graph_pos[id] + step + grav);
-                }
-                temp *= 0.97;
-            }
+        let index: std::collections::HashMap<_, _> = nodes.iter().enumerate()
+            .map(|(i, n)| (n.0, i)).collect();
+        let springs: Vec<_> = edges.iter().map(|&(a, b, score, _)| (index[&a], index[&b], score)).collect();
+        let pin = self.graph_drag.and_then(|id| index.get(&id).copied());
+        let warmup = self.graph_dirty || nodes.iter().any(|n| !self.graph_pos.contains_key(&n.0));
+        self.graph_pos.retain(|id, _| visible.contains(id));
+        let mut points: Vec<_> = nodes.iter().enumerate().map(|(i, n)| {
+            self.graph_pos.get(&n.0).copied().unwrap_or_else(|| {
+                let angle = i as f32 * 2.4;
+                egui::pos2(angle.cos(), angle.sin()) * (70.0 * (i as f32).sqrt())
+            })
+        }).collect();
+        let mut max_speed = 0.0;
+        for _ in 0..if warmup && pin.is_none() { 120 } else { 2 } {
+            max_speed = graph::step(&mut points, &springs, pin);
+            if max_speed < 0.05 { break; }
+        }
+        for (n, point) in nodes.iter().zip(points) {
+            self.graph_pos.insert(n.0, point);
+        }
+        if warmup && pin.is_none() {
             self.graph_dirty = false;
+            self.graph_fit = 0.0;
         }
 
         // Камера зависит только от холста, не от размеров открытой заметки.
@@ -1004,7 +1159,7 @@ impl App {
                 self.graph_pan += resp.drag_delta();
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
-            if resp.contains_pointer() {
+            if resp.contains_pointer() && self.graph_drag.is_none() {
                 let (wheel, pinch, cursor) = ui.input(|i| (
                     i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()
                 ));
@@ -1032,76 +1187,11 @@ impl App {
                             if ui.button("Вписать").on_hover_text("Показать весь граф").clicked() {
                                 self.graph_zoom = 1.;
                                 self.graph_pan = egui::Vec2::ZERO;
+                                self.graph_fit = 0.0;
                             }
                         });
                     });
                 });
-
-            // --- живая физика (как vis-network): узлы отталкиваются, связи пружинят,
-            // перетаскиваемый узел тянет соседей за собой ---
-            let mut max_speed = 0.0f32;
-            {
-                let ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
-                let edges3: Vec<(u64, u64, f32)> =
-                    edges.iter().map(|&(a, b, sc, _)| (a, b, sc)).collect();
-                let k: f32 = 250.0;
-                let rest: f32 = 195.0;
-                for _ in 0..2 {
-                    let mut disp: std::collections::HashMap<u64, egui::Vec2> =
-                        ids.iter().map(|id| (*id, egui::Vec2::ZERO)).collect();
-                    for i in 0..ids.len() {
-                        for j in (i + 1)..ids.len() {
-                            let pa = self.graph_pos[&ids[i]];
-                            let pb = self.graph_pos[&ids[j]];
-                            let mut delta = pa - pb;
-                            let mut dist = delta.length();
-                            if dist < 1.0 {
-                                let h = ids[i]
-                                    .wrapping_mul(2654435761)
-                                    .wrapping_add(ids[j].wrapping_mul(40503));
-                                let ang = (h % 1024) as f32 / 1024.0 * std::f32::consts::TAU;
-                                delta = egui::vec2(ang.cos(), ang.sin());
-                                dist = 1.0;
-                            }
-                            let force = (k * k / dist).min(120.0);
-                            let v = delta / dist * force;
-                            *disp.get_mut(&ids[i]).unwrap() += v;
-                            *disp.get_mut(&ids[j]).unwrap() -= v;
-                        }
-                    }
-                    for &(a, b, score) in &edges3 {
-                        if !self.graph_pos.contains_key(&a) || !self.graph_pos.contains_key(&b) {
-                            continue;
-                        }
-                        let pa = self.graph_pos[&a];
-                        let pb = self.graph_pos[&b];
-                        let delta = pa - pb;
-                        let dist = delta.length().max(1.0);
-                        let force = ((dist - rest) * 0.35 * (0.4 + score * 0.6)).clamp(-45.0, 45.0);
-                        let v = delta / dist * force;
-                        *disp.get_mut(&a).unwrap() -= v;
-                        *disp.get_mut(&b).unwrap() += v;
-                    }
-                    for id in &ids {
-                        if self.graph_drag == Some(*id) {
-                            self.graph_vel.insert(*id, egui::Vec2::ZERO);
-                            continue;
-                        }
-                        let grav = self.graph_pos[id].to_vec2() * -0.008;
-                        let force = disp[id] + grav;
-                        let mut vel = (self.graph_vel.get(id).copied().unwrap_or(egui::Vec2::ZERO)
-                            + force * 0.010)
-                            * 0.60;
-                        if vel.length() > 10.0 {
-                            vel = vel / vel.length() * 10.0;
-                        }
-                        self.graph_vel.insert(*id, vel);
-                        let p = self.graph_pos[id] + vel;
-                        self.graph_pos.insert(*id, p);
-                        max_speed = max_speed.max(vel.length());
-                    }
-                }
-            }
 
             // fit раскладки в экран
             let mut min = egui::pos2(f32::MAX, f32::MAX);
@@ -1116,9 +1206,24 @@ impl App {
             }
             let span_x = (max.x - min.x).max(100.0);
             let span_y = (max.y - min.y).max(100.0);
-            let fit = ((rect.width() - 80.).max(1.) / span_x)
-                .min((rect.height() - 164.).max(1.) / span_y) * self.graph_zoom;
-            let mid = egui::pos2((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+            let target_fit = ((rect.width() - 80.).max(1.) / span_x)
+                .min((rect.height() - 164.).max(1.) / span_y)
+                .clamp(0.01, 4.0);
+            let target_mid = egui::pos2((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+            if self.graph_fit <= 0.0 {
+                self.graph_fit = target_fit;
+                self.graph_mid = target_mid;
+            } else if self.graph_drag.is_none() {
+                let diff = target_mid - self.graph_mid;
+                let scale_diff = target_fit - self.graph_fit;
+                if diff.length() * target_fit + scale_diff.abs() * span_x.max(span_y) > 0.5 {
+                    self.graph_mid += diff * 0.12;
+                    self.graph_fit += scale_diff * 0.12;
+                    ui.ctx().request_repaint();
+                }
+            }
+            let fit = self.graph_fit * self.graph_zoom;
+            let mid = self.graph_mid;
             let center = rect.center() + self.graph_pan;
             let to_screen = |p: egui::Pos2| -> egui::Pos2 { center + (p - mid) * fit };
 
@@ -1163,7 +1268,7 @@ impl App {
                 let Some(&pos) = self.graph_pos.get(id) else { continue };
                 let center_px = to_screen(pos);
                 let d = deg.get(id).copied().unwrap_or(0);
-                let radius = if d > 0 { 7.0 + (d as f32).min(8.0) * 1.6 } else { 4.5 };
+                let radius = graph::radius(d, fit);
                 let node_rect = egui::Rect::from_center_size(
                     center_px,
                     egui::vec2(radius * 2.0 + 6.0, radius * 2.0 + 6.0),
@@ -1183,9 +1288,10 @@ impl App {
                         // узел следует за указателем; физика тянет соседей за ним
                         dragged_now = Some(*id);
                         if let Some(ptr) = node_resp.interact_pointer_pos() {
+                            let inset = (radius + 3.0).min(rect.width().min(rect.height()).max(0.0) * 0.45);
+                            let ptr = rect.shrink(inset).clamp(ptr);
                             let world = mid + (ptr - center) / fit;
                             self.graph_pos.insert(*id, world);
-                            self.graph_vel.insert(*id, node_resp.drag_delta() / fit);
                         }
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     }
@@ -1207,10 +1313,13 @@ impl App {
                 let hovered = node_resp.hovered();
                 let is_sel = selected == Some(*id);
                 let is_src = linking == Some(*id);
+                let tagged_col = first_tag.get(id).map(|t| tag_color(t));
                 let color = if is_src {
                     egui::Color32::from_rgb(120, 220, 130)
                 } else if is_sel || hovered {
                     accent
+                } else if let Some(c) = tagged_col {
+                    c
                 } else if d == 0 {
                     ui.visuals()
                         .widgets
@@ -1258,7 +1367,7 @@ impl App {
                     if let Some(ptr) = ui.input(|i| i.pointer.latest_pos()) {
                         painter.line_segment(
                             [to_screen(ps), ptr],
-                            egui::Stroke::new(2.0, egui::Color32::from_rgb(120, 220, 130)),
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(120, 220, 130)),
                         );
                     }
                 }
@@ -1274,11 +1383,7 @@ impl App {
                                 }
                                 if let Some(&pp) = self.graph_pos.get(nid) {
                                     let d = deg.get(nid).copied().unwrap_or(0);
-                                    let radius = if d > 0 {
-                                        7.0 + (d as f32).min(8.0) * 1.6
-                                    } else {
-                                        4.5
-                                    };
+                                    let radius = graph::radius(d, fit);
                                     if to_screen(pp).distance(ptr) <= radius + 10.0 {
                                         target = Some(*nid);
                                         break;
@@ -1501,45 +1606,6 @@ impl App {
                 if close {
                     self.link_search_src = None;
                     self.link_search_q.clear();
-                }
-            }
-
-            // --- подтверждение удаления записи из графа ---
-            if let Some(did) = self.confirm_delete {
-                if self.entries.iter().any(|e| e.id == did) {
-                    let mut cancel = false;
-                    let mut really = false;
-                    egui::Window::new("Удалить запись?")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                        .show(ui.ctx(), |ui| {
-                            ui.label("Запись будет удалена безвозвратно.");
-                            ui.horizontal(|ui| {
-                                if ui.button("Удалить").clicked() {
-                                    really = true;
-                                }
-                                if ui.button("Отмена").clicked() {
-                                    cancel = true;
-                                }
-                            });
-                        });
-                    if really {
-                        self.entries.retain(|e| e.id != did);
-                        if self.graph_selected == Some(did) {
-                            self.graph_selected = None;
-                        }
-                        self.links_dirty = true;
-                        self.graph_dirty = true;
-                        self.journal_dirty = true;
-                        self.confirm_delete = None;
-                        self.paste_log = "запись удалена".into();
-                    }
-                    if cancel {
-                        self.confirm_delete = None;
-                    }
-                } else {
-                    self.confirm_delete = None;
                 }
             }
 
@@ -1942,6 +2008,8 @@ impl eframe::App for App {
                             text,
                             from,
                             duration,
+                            tags: vec![],
+                            fav: false,
                             editing: false,
                         },
                     );
@@ -2079,6 +2147,7 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
                 .show(ctx, |ui| self.render_graph(ui));
+            self.delete_dialog(ctx);
             return;
         }
         // ---------- основной интерфейс ----------
@@ -2238,71 +2307,86 @@ impl eframe::App for App {
                         .fill(ctx.style().visuals.panel_fill),
                 )
                 .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
-                        appearance::brand(ui);
-                        ui.label(
-                            egui::RichText::new(format!("версия {}", env!("CARGO_PKG_VERSION")))
-                                .small()
-                                .weak(),
-                        );
-                        if let updater::UpdState::Available { version, .. } = &self.upd_state {
-                            ui.add_space(4.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(26.0);
+                            appearance::brand(ui);
                             ui.label(
-                                egui::RichText::new(format!("доступно обновление {version} — в настройках"))
+                                egui::RichText::new(format!("версия {}", env!("CARGO_PKG_VERSION")))
                                     .small()
-                                    .color(ui.visuals().hyperlink_color),
+                                    .weak(),
                             );
-                        }
-                        ui.add_space(18.0);
-                        appearance::card(ui).inner_margin(24).show(ui, |ui| {
-                            ui.set_width(430.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Локальный голосовой ввод для Windows:\n\nголосовые из Telegram и диктовка с микрофона\nпревращаются в текст прямо на вашем компьютере —\nбез облаков и сторонних серверов.\nЖурнал хранится только у вас, под шифрованием.",
-                                    )
-                                    .size(15.0),
-                                );
-                                ui.add_space(14.0);
-                                if ui
-                                    .add(appearance::primary("Сайт автора — resh-team.ru"))
-                                    .clicked()
-                                {
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", "https://resh-team.ru"])
-                                        .spawn();
-                                }
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new("Программа бесплатна и развивается на энтузиазме.
-Если она экономит ваше время — можете угостить автора кофе:")
-                                        .small()
-                                        .weak(),
-                                );
+                            if let updater::UpdState::Available { version, .. } = &self.upd_state {
                                 ui.add_space(4.0);
-                                if ui
-                                    .add(appearance::primary("☕ Угостить кофе — Boosty"))
-                                    .clicked()
-                                {
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
-                                        .spawn();
+                                ui.label(
+                                    egui::RichText::new(format!("доступно обновление {version} — в настройках"))
+                                        .small()
+                                        .color(ui.visuals().hyperlink_color),
+                                );
+                            }
+                            ui.add_space(16.0);
+
+                            appearance::card(ui).inner_margin(22).show(ui, |ui| {
+                                ui.set_width(460.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(egui::RichText::new(
+                                        "Локальный голосовой ввод для Windows"
+                                    ).size(16.5).strong());
+                                    ui.add_space(8.0);
+                                });
+                                for line in [
+                                    "•   диктовка с микрофона в любое поле ввода — по горячей клавише",
+                                    "•   голосовые из Telegram превращаются в заметки на вашем ПК",
+                                    "•   журнал с поиском, метками и графом связей между записями",
+                                    "•   всё работает локально: без облаков, журнал под шифрованием",
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        ui.label(egui::RichText::new(line).size(14.));
+                                    });
+                                    ui.add_space(2.0);
                                 }
                             });
+                            ui.add_space(12.0);
+
+                            appearance::card(ui).inner_margin(22).show(ui, |ui| {
+                                ui.set_width(460.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Программа бесплатна и развивается на энтузиазме.\n\
+                                            Если она экономит ваше время — можете угостить автора кофе."
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.add(appearance::primary("☕ Угостить кофе — Boosty")).clicked() {
+                                            let _ = std::process::Command::new("cmd")
+                                                .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
+                                                .spawn();
+                                        }
+                                        if ui.button("Сайт — resh-team.ru").clicked() {
+                                            let _ = std::process::Command::new("cmd")
+                                                .args(["/c", "start", "", "https://resh-team.ru"])
+                                                .spawn();
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Распознавание речи — tinyasr, полностью на вашем компьютере.\n\
+                                    Переписка с ботом идёт через серверы Telegram — это транспорт,\n\
+                                    программа сама ничего никуда не отправляет.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(16.0);
                         });
-                        ui.add_space(18.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Распознавание: tinyasr, полностью локально\nПереписка с ботом проходит через серверы Telegram —\nэто транспорт, программа ничего никуда не отправляет сама",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                        ui.add_space(10.0);
-                        if ui.small_button("← назад к журналу").clicked() {
-                            self.show_about = false;
-                        }
                     });
                 });
             return;
@@ -2317,475 +2401,504 @@ impl eframe::App for App {
                         .fill(ctx.style().visuals.panel_fill),
                 )
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.heading("Настройки");
-                        ui.label(
-                            egui::RichText::new("применяются автоматически")
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_space(6.0);
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if self.cfg.theme.picker(ui) {
-                                save_config(&self.cfg);
-                            }
-                        });
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.heading("Обновления");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("текущая версия: {}", env!("CARGO_PKG_VERSION")))
-                                        .small()
-                                        .weak(),
-                                );
-                                match &self.upd_state {
-                                    updater::UpdState::Unknown | updater::UpdState::UpToDate => {
-                                        if ui.button("Проверить обновления").clicked() {
-                                            self.check_updates(ctx);
-                                        }
-                                        if self.upd_state == updater::UpdState::UpToDate {
-                                            ui.label(egui::RichText::new("у вас последняя версия").small());
-                                        }
-                                    }
-                                    updater::UpdState::Checking => {
-                                        ui.spinner();
-                                        ui.label(egui::RichText::new("проверяю…").small().weak());
-                                    }
-                                    updater::UpdState::Available { version, .. } => {
-                                        if ui
-                                            .add(appearance::primary(format!("Скачать обновление {version}")))
-                                            .clicked()
-                                        {
-                                            if let updater::UpdState::Available { url, .. } = &self.upd_state {
-                                                let url = url.clone();
-                                                self.upd_state = updater::UpdState::Downloading(None);
-                                                let (tx, rx) = channel();
-                                                self.upd_rx = Some(rx);
-                                                updater::spawn_download(url, tx, ctx.clone());
-                                            }
-                                        }
-                                    }
-                                    updater::UpdState::Downloading(pct) => {
-                                        ui.spinner();
-                                        let text = match pct {
-                                            Some(p) => format!("скачивание: {p}%"),
-                                            None => "скачивание…".to_string(),
-                                        };
-                                        ui.label(egui::RichText::new(text).small().weak());
-                                    }
-                                    updater::UpdState::Ready => {
-                                        if ui
-                                            .add(appearance::primary("Перезапустить и обновить"))
-                                            .clicked()
-                                        {
-                                            if let Err(e) = updater::install_and_restart() {
-                                                self.upd_state = updater::UpdState::Failed(e);
-                                            }
-                                        }
-                                        ui.label(egui::RichText::new("готово к установке").small());
-                                    }
-                                    updater::UpdState::Failed(e) => {
-                                        ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
-                                        if ui.button("Ещё раз").clicked() {
-                                            self.check_updates(ctx);
-                                        }
-                                    }
-                                }
-                            });
-                            if let updater::UpdState::Available { version, notes, .. } = &self.upd_state {
-                                ui.label(
-                                    egui::RichText::new(format!("доступна версия {version}"))
-                                        .small()
-                                        .strong(),
-                                );
-                                if !notes.is_empty() {
-                                    ui.label(egui::RichText::new(notes).small().weak());
-                                }
-                            }
-                        });
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.heading("Telegram и распознавание");
-                            ui.label(egui::RichText::new(
-                                "Telegram необязателен: диктовка с микрофона работает и без него.\n\
-                                Свой бот нужен, чтобы превращать в текст голосовые сообщения —\n\
-                                он привязан только к вашей программе, данные идут напрямую."
-                            ).small().weak());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("1.");
-                                if ui.link("Откройте @BotFather в Telegram").clicked() {
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", "https://t.me/botfather"])
-                                        .spawn();
-                                }
-                            });
-                            ui.label("2.  Отправьте /newbot, придумайте имя — получите токен");
-                            ui.label("3.  Вставьте токен ниже и напишите боту /start — он запомнит вас\n     как владельца и будет игнорировать всех остальных");
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Токен бота");
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.telegram_token)
-                                        .desired_width(340.0)
-                                        .password(true),
-                                );
-                                if resp.changed() {
-                                    save_config(&self.cfg);
-                                }
-                                if resp.lost_focus() {
-                                    self.restart_pipeline();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "");
-                                if ui.button("Проверить подключение").clicked() && self.tg_check.is_none() {
-                                    let token = self.cfg.telegram_token.trim().to_string();
-                                    let (tx, rx) = channel();
-                                    self.tg_check = Some(rx);
-                                    self.tg_check_msg = "проверяю…".into();
-                                    std::thread::spawn(move || {
-                                        let res = if token.is_empty() {
-                                            Err("сначала вставьте токен".to_string())
-                                        } else {
-                                            telegram::check_token(&token)
-                                        };
-                                        let _ = tx.send(res);
-                                    });
-                                }
-                                if !self.tg_check_msg.is_empty() {
-                                    ui.label(&self.tg_check_msg);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Владелец");
-                                if self.cfg.allowed_user_id != 0 {
-                                    ui.label(format!("привязан, id {}", self.cfg.allowed_user_id));
-                                    if ui.button("Сбросить").clicked() {
-                                        self.cfg.allowed_user_id = 0;
+                        ui.weak("Изменения сохраняются автоматически");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (page, label) in [
+                            (SettingsPage::General, "Общие"),
+                            (SettingsPage::Dictation, "Диктовка и язык"),
+                            (SettingsPage::Telegram, "Telegram"),
+                            (SettingsPage::Journal, "Журнал и связи"),
+                            (SettingsPage::Security, "Защита"),
+                        ] {
+                            ui.selectable_value(&mut self.settings_page, page, label);
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().id_salt(self.settings_page).show(ui, |ui| {
+                        match self.settings_page {
+                            SettingsPage::General => {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Оформление");
+                                    if self.cfg.theme.picker(ui) {
                                         save_config(&self.cfg);
-                                        self.restart_pipeline();
-                                        self.status = "владелец сброшен — напишите боту заново".into();
                                     }
-                                } else {
-                                    ui.label(egui::RichText::new(
-                                        "не привязан — напишите боту любое сообщение, и он запомнит вас"
-                                    ).small().weak());
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Язык распознавания");
-                                let cur = lang_name(&self.cfg.lang);
-                                let mut picked: Option<String> = None;
-                                egui::ComboBox::from_id_salt("lang_pick")
-                                    .selected_text(cur)
-                                    .width(170.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.lang_search)
-                                                .desired_width(160.0)
-                                                .hint_text("поиск…"),
+                                });
+
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Обновления");
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("текущая версия: {}", env!("CARGO_PKG_VERSION")))
+                                                .small()
+                                                .weak(),
                                         );
-                                        ui.separator();
-                                        let q = self.lang_search.trim().to_lowercase();
-                                        for (code, name) in LANGS {
-                                            if !q.is_empty()
-                                                && !name.to_lowercase().contains(&q)
-                                                && !code.contains(&q)
-                                            {
-                                                continue;
+                                        match &self.upd_state {
+                                            updater::UpdState::Unknown | updater::UpdState::UpToDate => {
+                                                if ui.button("Проверить обновления").clicked() {
+                                                    self.check_updates(ctx);
+                                                }
+                                                if self.upd_state == updater::UpdState::UpToDate {
+                                                    ui.label(egui::RichText::new("у вас последняя версия").small());
+                                                }
                                             }
-                                            if ui
-                                                .selectable_label(self.cfg.lang == *code, *name)
-                                                .clicked()
-                                            {
-                                                picked = Some(code.to_string());
-                                                ui.close_menu();
+                                            updater::UpdState::Checking => {
+                                                ui.spinner();
+                                                ui.label(egui::RichText::new("проверяю…").small().weak());
                                             }
-                                        }
-                                    });
-                                if let Some(code) = picked {
-                                    self.cfg.lang = code;
-                                    self.lang_search.clear();
-                                    save_config(&self.cfg);
-                                    self.restart_pipeline();
-                                }
-                            });
-                        });
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.heading("Перенос журнала");
-                            ui.label(egui::RichText::new(
-                                "Экспорт сохраняет записи в файл JSON открытым текстом —\n\
-                                храните его как личный документ и удаляйте после переноса."
-                            ).small().weak());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Экспорт…").clicked() {
-                                    match export_journal(&self.entries) {
-                                        Ok(path) => self.status = format!("журнал сохранён: {}", path.display()),
-                                        Err(e) if e != "отменено" => self.status = format!("экспорт: {e}"),
-                                        _ => {}
-                                    }
-                                }
-                                if ui.button("Импорт…").clicked() {
-                                    match import_journal(&mut self.entries, &mut self.next_id) {
-                                        Ok((added, dupes)) => {
-                                            self.links_dirty |= added > 0;
-                                            self.save_journal_now();
-                                            self.status = format!(
-                                                "импорт: добавлено {added}, дублей пропущено {dupes}"
-                                            );
-                                        }
-                                        Err(e) if e != "отменено" => self.status = format!("импорт: {e}"),
-                                        _ => {}
-                                    }
-                                }
-                                ui.label(egui::RichText::new(
-                                    "при импорте совпадающие записи не дублируются"
-                                ).small().weak());
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Автосвязывание");
-                                let before = self.cfg.link_threshold;
-                                ui.add(
-                                    egui::Slider::new(&mut self.cfg.link_threshold, 0.15..=0.60)
-                                        .custom_formatter(|v, _| {
-                                            if v < 0.25 { "максимум связей".into() }
-                                            else if v < 0.35 { "сбалансированно".into() }
-                                            else if v < 0.48 { "строго".into() }
-                                            else { "минимум связей".into() }
-                                        })
-                                        
-                                );
-                                if (self.cfg.link_threshold - before).abs() > 0.001 {
-                                    save_config(&self.cfg);
-                                    self.links_dirty = true;
-                                }
-                            });
-                            ui.label(egui::RichText::new(
-                                "Насколько похожими должны быть записи, чтобы связаться автоматически.\n\
-                                Ручные связи этой настройкой не затрагиваются и не удаляются никогда."
-                            ).small().weak());
-                            ui.add_space(8.0);
-                            ui.separator();
-                            // семантическая модель: опциональная докачка для связи синонимов
-                            let sem_before = self.cfg.semantic_links;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(&mut self.cfg.semantic_links, "Семантические связи")
-                                    .changed()
-                                {
-                                    save_config(&self.cfg);
-                                }
-                                match &self.sem_state {
-                                    semantic::SemState::Loading(pct) => {
-                                        ui.spinner();
-                                        let text = match pct {
-                                            Some(p) => format!("скачивание модели: {p}%"),
-                                            None => "подготовка модели…".to_string(),
-                                        };
-                                        ui.label(egui::RichText::new(text).small().weak());
-                                    }
-                                    semantic::SemState::Ready => {
-                                        ui.label(egui::RichText::new("модель готова").small());
-                                    }
-                                    semantic::SemState::Failed(e) => {
-                                        ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
-                                    }
-                                    semantic::SemState::Off => {
-                                        if self.cfg.semantic_links {
-                                            ui.label(egui::RichText::new("включится при следующем запуске").small().weak());
-                                        }
-                                    }
-                                }
-                            });
-                            if self.cfg.semantic_links && !sem_before {
-                                self.start_semantic(ctx);
-                            }
-                            ui.label(egui::RichText::new(
-                                "Нейросетевая модель эмбеддингов связывает записи по смыслу,\n\
-                                даже если слова разные (синонимы, перефразирование).\n\
-                                Скачивается один раз (~250 МБ) и работает полностью локально."
-                            ).small().weak());
-                        });
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.heading("Диктовка с микрофона");
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Автовставка");
-                                if ui
-                                    .checkbox(&mut self.cfg.autopaste, "вставлять текст в активное поле")
-                                    .changed()
-                                {
-                                    save_config(&self.cfg);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Режим записи");
-                                let mut mode_changed = false;
-                                mode_changed |= ui
-                                    .selectable_value(
-                                        &mut self.cfg.hotkey_mode,
-                                        "toggle".to_string(),
-                                        "Нажал — старт, ещё раз — стоп",
-                                    )
-                                    .changed();
-                                mode_changed |= ui
-                                    .selectable_value(
-                                        &mut self.cfg.hotkey_mode,
-                                        "hold".to_string(),
-                                        "Удерживать пока говоришь",
-                                    )
-                                    .changed();
-                                if mode_changed {
-                                    save_config(&self.cfg);
-                                    self.restart_pipeline();
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Горячая клавиша");
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.cfg.hotkey)
-                                        .desired_width(140.0),
-                                );
-                                if resp.changed() {
-                                    save_config(&self.cfg);
-                                }
-                                if resp.lost_focus() {
-                                    self.restart_pipeline();
-                                }
-                                let valid = hotkey::parse_hotkey(&self.cfg.hotkey).is_some();
-                                if valid {
-                                    ui.colored_label(ui.visuals().hyperlink_color, "Формат верный");
-                                } else {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(230, 90, 90),
-                                        "не распознана",
-                                    );
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                appearance::field(ui, "Микрофон");
-                                let current = if self.cfg.mic_device.is_empty() {
-                                    "по умолчанию".to_string()
-                                } else {
-                                    self.cfg.mic_device.clone()
-                                };
-                                let mut mic_changed = false;
-                                egui::ComboBox::from_id_salt("mic_sel")
-                                    .selected_text(current)
-                                    .width(280.0)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                self.cfg.mic_device.is_empty(),
-                                                "по умолчанию",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.cfg.mic_device.clear();
-                                            mic_changed = true;
-                                        }
-                                        for d in self.mic_list.clone() {
-                                            let sel = self.cfg.mic_device == d;
-                                            if ui.selectable_label(sel, &d).clicked() {
-                                                self.cfg.mic_device = d.clone();
-                                                mic_changed = true;
+                                            updater::UpdState::Available { version, .. } => {
+                                                if ui
+                                                    .add(appearance::primary(format!("Скачать обновление {version}")))
+                                                    .clicked()
+                                                {
+                                                    if let updater::UpdState::Available { url, .. } = &self.upd_state {
+                                                        let url = url.clone();
+                                                        self.upd_state = updater::UpdState::Downloading(None);
+                                                        let (tx, rx) = channel();
+                                                        self.upd_rx = Some(rx);
+                                                        updater::spawn_download(url, tx, ctx.clone());
+                                                    }
+                                                }
+                                            }
+                                            updater::UpdState::Downloading(pct) => {
+                                                ui.spinner();
+                                                let text = match pct {
+                                                    Some(p) => format!("скачивание: {p}%"),
+                                                    None => "скачивание…".to_string(),
+                                                };
+                                                ui.label(egui::RichText::new(text).small().weak());
+                                            }
+                                            updater::UpdState::Ready => {
+                                                if ui
+                                                    .add(appearance::primary("Перезапустить и обновить"))
+                                                    .clicked()
+                                                {
+                                                    if let Err(e) = updater::install_and_restart() {
+                                                        self.upd_state = updater::UpdState::Failed(e);
+                                                    }
+                                                }
+                                                ui.label(egui::RichText::new("готово к установке").small());
+                                            }
+                                            updater::UpdState::Failed(e) => {
+                                                ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
+                                                if ui.button("Ещё раз").clicked() {
+                                                    self.check_updates(ctx);
+                                                }
                                             }
                                         }
                                     });
-                                if mic_changed {
-                                    save_config(&self.cfg);
-                                    self.restart_pipeline();
-                                }
-                                if ui.small_button("обновить").clicked() {
-                                    self.mic_list = mic::input_devices();
-                                }
-                            });
-                        });
-
-                        appearance::card(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.heading("Код доступа");
-                            if pin_is_set(&self.cfg) {
-                                ui.label("код установлен — журнал зашифрован");
-                            } else {
-                                ui.label("Код не установлен. Журнал хранится открытым текстом.");
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Новый код:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.pin_new1)
-                                        .password(true)
-                                        .desired_width(120.0),
-                                );
-                                ui.label("ещё раз:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.pin_new2)
-                                        .password(true)
-                                        .desired_width(120.0),
-                                );
-                                if ui
-                                    .button(if pin_is_set(&self.cfg) { "Сменить" } else { "Установить" })
-                                    .clicked()
-                                {
-                                    if self.pin_new1.len() < 4 {
-                                        self.settings_msg = "минимум 4 символа".into();
-                                    } else if self.pin_new1 != self.pin_new2 {
-                                        self.settings_msg = "коды не совпадают".into();
-                                    } else {
-                                        let salt = crypto::gen_salt();
-                                        self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
-                                        self.enc_key = Some(crypto::derive_key(&salt, &self.pin_new1));
-                                        self.cfg.pin_salt = salt;
-                                        save_config(&self.cfg);
-                                        self.pin_new1.clear();
-                                        self.pin_new2.clear();
-                                        self.settings_msg = "код обновлён, журнал перешифрован".into();
-                                        self.journal_dirty = true;
-                                    }
-                                }
-                            });
-                            // снятие защиты — только после подтверждения текущим кодом
-                            if pin_is_set(&self.cfg) {
-                                ui.horizontal(|ui| {
-                                    ui.label("Текущий код:");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.pin_remove)
-                                            .password(true)
-                                            .desired_width(120.0),
-                                    );
-                                    if ui.button("Убрать защиту").clicked() {
-                                        let auth =
-                                            crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_remove);
-                                        if auth != self.cfg.pin_auth {
-                                            self.settings_msg = "неверный код — защита оставлена".into();
-                                        } else {
-                                            self.cfg.pin_auth.clear();
-                                            self.cfg.pin_salt.clear();
-                                            self.enc_key = None;
-                                            save_config(&self.cfg);
-                                            self.pin_remove.clear();
-                                            self.journal_dirty = true; // перезапишется открытым
-                                            self.settings_msg =
-                                                "защита снята, журнал расшифрован".into();
-                                            log_line("pin снят пользователем");
+                                    if let updater::UpdState::Available { version, notes, .. } = &self.upd_state {
+                                        ui.label(
+                                            egui::RichText::new(format!("доступна версия {version}"))
+                                                .small()
+                                                .strong(),
+                                        );
+                                        if !notes.is_empty() {
+                                            ui.label(egui::RichText::new(notes).small().weak());
                                         }
                                     }
                                 });
                             }
-                            if !self.settings_msg.is_empty() {
-                                ui.label(&self.settings_msg);
+                            SettingsPage::Dictation => {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Распознавание речи");
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Язык распознавания");
+                                        let cur = lang_name(&self.cfg.lang);
+                                        let mut picked: Option<String> = None;
+                                        egui::ComboBox::from_id_salt("lang_pick")
+                                            .selected_text(cur)
+                                            .width(170.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.lang_search)
+                                                        .desired_width(160.0)
+                                                        .hint_text("поиск…"),
+                                                );
+                                                ui.separator();
+                                                let q = self.lang_search.trim().to_lowercase();
+                                                for (code, name) in LANGS {
+                                                    if !q.is_empty()
+                                                        && !name.to_lowercase().contains(&q)
+                                                        && !code.contains(&q)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(self.cfg.lang == *code, *name)
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(code.to_string());
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                        if let Some(code) = picked {
+                                            self.cfg.lang = code;
+                                            self.lang_search.clear();
+                                            save_config(&self.cfg);
+                                            self.restart_pipeline();
+                                        }
+                                    });
+                                });
+
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Диктовка с микрофона");
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Автовставка");
+                                        if ui
+                                            .checkbox(&mut self.cfg.autopaste, "вставлять текст в активное поле")
+                                            .changed()
+                                        {
+                                            save_config(&self.cfg);
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Режим записи");
+                                        let mut mode_changed = false;
+                                        mode_changed |= ui
+                                            .selectable_value(
+                                                &mut self.cfg.hotkey_mode,
+                                                "toggle".to_string(),
+                                                "Нажал — старт, ещё раз — стоп",
+                                            )
+                                            .changed();
+                                        mode_changed |= ui
+                                            .selectable_value(
+                                                &mut self.cfg.hotkey_mode,
+                                                "hold".to_string(),
+                                                "Удерживать пока говоришь",
+                                            )
+                                            .changed();
+                                        if mode_changed {
+                                            save_config(&self.cfg);
+                                            self.restart_pipeline();
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Горячая клавиша");
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.cfg.hotkey)
+                                                .desired_width(140.0),
+                                        );
+                                        if resp.changed() {
+                                            save_config(&self.cfg);
+                                        }
+                                        if resp.lost_focus() {
+                                            self.restart_pipeline();
+                                        }
+                                        let valid = hotkey::parse_hotkey(&self.cfg.hotkey).is_some();
+                                        if valid {
+                                            ui.colored_label(ui.visuals().hyperlink_color, "Формат верный");
+                                        } else {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(230, 90, 90),
+                                                "не распознана",
+                                            );
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Микрофон");
+                                        let current = if self.cfg.mic_device.is_empty() {
+                                            "по умолчанию".to_string()
+                                        } else {
+                                            self.cfg.mic_device.clone()
+                                        };
+                                        let mut mic_changed = false;
+                                        egui::ComboBox::from_id_salt("mic_sel")
+                                            .selected_text(current)
+                                            .width(280.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.cfg.mic_device.is_empty(),
+                                                        "по умолчанию",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.cfg.mic_device.clear();
+                                                    mic_changed = true;
+                                                }
+                                                for d in self.mic_list.clone() {
+                                                    let sel = self.cfg.mic_device == d;
+                                                    if ui.selectable_label(sel, &d).clicked() {
+                                                        self.cfg.mic_device = d.clone();
+                                                        mic_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        if mic_changed {
+                                            save_config(&self.cfg);
+                                            self.restart_pipeline();
+                                        }
+                                        if ui.small_button("обновить").clicked() {
+                                            self.mic_list = mic::input_devices();
+                                        }
+                                    });
+                                });
                             }
-                        });
+                            SettingsPage::Telegram => {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Telegram-бот");
+                                    ui.label(egui::RichText::new(
+                                        "Telegram необязателен: диктовка с микрофона работает и без него.\n\
+                                        Свой бот нужен, чтобы превращать в текст голосовые сообщения —\n\
+                                        он привязан только к вашей программе, данные идут напрямую."
+                                    ).small().weak());
+                                    ui.add_space(4.0);
+                                    ui.collapsing("Как подключить бота", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("1.");
+                                            if ui.link("Откройте @BotFather в Telegram").clicked() {
+                                                let _ = std::process::Command::new("cmd")
+                                                    .args(["/c", "start", "", "https://t.me/botfather"])
+                                                    .spawn();
+                                            }
+                                        });
+                                        ui.label("2.  Отправьте /newbot, придумайте имя — получите токен");
+                                        ui.label("3.  Вставьте токен ниже и напишите боту /start — он запомнит вас\n     как владельца и будет игнорировать всех остальных");
+                                        ui.add_space(4.0);
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Токен бота");
+                                        let resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.cfg.telegram_token)
+                                                .desired_width(340.0)
+                                                .password(true),
+                                        );
+                                        if resp.changed() {
+                                            save_config(&self.cfg);
+                                        }
+                                        if resp.lost_focus() {
+                                            self.restart_pipeline();
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "");
+                                        if ui.button("Проверить подключение").clicked() && self.tg_check.is_none() {
+                                            let token = self.cfg.telegram_token.trim().to_string();
+                                            let (tx, rx) = channel();
+                                            self.tg_check = Some(rx);
+                                            self.tg_check_msg = "проверяю…".into();
+                                            std::thread::spawn(move || {
+                                                let res = if token.is_empty() {
+                                                    Err("сначала вставьте токен".to_string())
+                                                } else {
+                                                    telegram::check_token(&token)
+                                                };
+                                                let _ = tx.send(res);
+                                            });
+                                        }
+                                        if !self.tg_check_msg.is_empty() {
+                                            ui.label(&self.tg_check_msg);
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Владелец");
+                                        if self.cfg.allowed_user_id != 0 {
+                                            ui.label(format!("привязан, id {}", self.cfg.allowed_user_id));
+                                            if ui.button("Сбросить").clicked() {
+                                                self.cfg.allowed_user_id = 0;
+                                                save_config(&self.cfg);
+                                                self.restart_pipeline();
+                                                self.status = "владелец сброшен — напишите боту заново".into();
+                                            }
+                                        } else {
+                                            ui.label(egui::RichText::new(
+                                                "не привязан — напишите боту любое сообщение, и он запомнит вас"
+                                            ).small().weak());
+                                        }
+                                    });
+                                });
+                            }
+                            SettingsPage::Journal => {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Связи между записями");
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Автосвязывание");
+                                        let before = self.cfg.link_threshold;
+                                        ui.add(
+                                            egui::Slider::new(&mut self.cfg.link_threshold, 0.15..=0.60)
+                                                .custom_formatter(|v, _| {
+                                                    if v < 0.25 { "максимум связей".into() }
+                                                    else if v < 0.35 { "сбалансированно".into() }
+                                                    else if v < 0.48 { "строго".into() }
+                                                    else { "минимум связей".into() }
+                                                })
+
+                                        );
+                                        if (self.cfg.link_threshold - before).abs() > 0.001 {
+                                            save_config(&self.cfg);
+                                            self.links_dirty = true;
+                                        }
+                                    });
+                                    ui.label(egui::RichText::new(
+                                        "Насколько похожими должны быть записи, чтобы связаться автоматически.\n\
+                                        Ручные связи этой настройкой не затрагиваются и не удаляются никогда."
+                                    ).small().weak());
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    // семантическая модель: опциональная докачка для связи синонимов
+                                    let sem_before = self.cfg.semantic_links;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(&mut self.cfg.semantic_links, "Семантические связи")
+                                            .changed()
+                                        {
+                                            save_config(&self.cfg);
+                                        }
+                                        match &self.sem_state {
+                                            semantic::SemState::Loading(pct) => {
+                                                ui.spinner();
+                                                let text = match pct {
+                                                    Some(p) => format!("скачивание модели: {p}%"),
+                                                    None => "подготовка модели…".to_string(),
+                                                };
+                                                ui.label(egui::RichText::new(text).small().weak());
+                                            }
+                                            semantic::SemState::Ready => {
+                                                ui.label(egui::RichText::new("модель готова").small());
+                                            }
+                                            semantic::SemState::Failed(e) => {
+                                                ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
+                                            }
+                                            semantic::SemState::Off => {
+                                                if self.cfg.semantic_links {
+                                                    ui.label(egui::RichText::new("включится при следующем запуске").small().weak());
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if self.cfg.semantic_links && !sem_before {
+                                        self.start_semantic(ctx);
+                                    }
+                                    ui.label(egui::RichText::new(
+                                        "Нейросетевая модель эмбеддингов связывает записи по смыслу,\n\
+                                        даже если слова разные (синонимы, перефразирование).\n\
+                                        Скачивается один раз (~250 МБ) и работает полностью локально."
+                                    ).small().weak());
+                                });
+
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Перенос журнала");
+                                    ui.label(egui::RichText::new(
+                                        "Экспорт сохраняет записи в файл JSON открытым текстом —\n\
+                                        храните его как личный документ и удаляйте после переноса."
+                                    ).small().weak());
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Экспорт…").clicked() {
+                                            match export_journal(&self.entries) {
+                                                Ok(path) => self.status = format!("журнал сохранён: {}", path.display()),
+                                                Err(e) if e != "отменено" => self.status = format!("экспорт: {e}"),
+                                                _ => {}
+                                            }
+                                        }
+                                        if ui.button("Импорт…").clicked() {
+                                            match import_journal(&mut self.entries, &mut self.next_id) {
+                                                Ok((added, dupes)) => {
+                                                    self.links_dirty |= added > 0;
+                                                    self.save_journal_now();
+                                                    self.status = format!(
+                                                        "импорт: добавлено {added}, дублей пропущено {dupes}"
+                                                    );
+                                                }
+                                                Err(e) if e != "отменено" => self.status = format!("импорт: {e}"),
+                                                _ => {}
+                                            }
+                                        }
+                                        ui.label(egui::RichText::new(
+                                            "при импорте совпадающие записи не дублируются"
+                                        ).small().weak());
+                                    });
+                                });
+                            }
+                            SettingsPage::Security => {
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.heading("Код доступа");
+                                    if pin_is_set(&self.cfg) {
+                                        ui.label("код установлен — журнал зашифрован");
+                                    } else {
+                                        ui.label("Код не установлен. Журнал хранится открытым текстом.");
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("Новый код:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.pin_new1)
+                                                .password(true)
+                                                .desired_width(120.0),
+                                        );
+                                        ui.label("ещё раз:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.pin_new2)
+                                                .password(true)
+                                                .desired_width(120.0),
+                                        );
+                                        if ui
+                                            .button(if pin_is_set(&self.cfg) { "Сменить" } else { "Установить" })
+                                            .clicked()
+                                        {
+                                            if self.pin_new1.len() < 4 {
+                                                self.settings_msg = "минимум 4 символа".into();
+                                            } else if self.pin_new1 != self.pin_new2 {
+                                                self.settings_msg = "коды не совпадают".into();
+                                            } else {
+                                                let salt = crypto::gen_salt();
+                                                self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
+                                                self.enc_key = Some(crypto::derive_key(&salt, &self.pin_new1));
+                                                self.cfg.pin_salt = salt;
+                                                save_config(&self.cfg);
+                                                self.pin_new1.clear();
+                                                self.pin_new2.clear();
+                                                self.settings_msg = "код обновлён, журнал перешифрован".into();
+                                                self.journal_dirty = true;
+                                            }
+                                        }
+                                    });
+                                    // снятие защиты — только после подтверждения текущим кодом
+                                    if pin_is_set(&self.cfg) {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Текущий код:");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.pin_remove)
+                                                    .password(true)
+                                                    .desired_width(120.0),
+                                            );
+                                            if ui.button("Убрать защиту").clicked() {
+                                                let auth =
+                                                    crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_remove);
+                                                if auth != self.cfg.pin_auth {
+                                                    self.settings_msg = "неверный код — защита оставлена".into();
+                                                } else {
+                                                    self.cfg.pin_auth.clear();
+                                                    self.cfg.pin_salt.clear();
+                                                    self.enc_key = None;
+                                                    save_config(&self.cfg);
+                                                    self.pin_remove.clear();
+                                                    self.journal_dirty = true; // перезапишется открытым
+                                                    self.settings_msg =
+                                                        "защита снята, журнал расшифрован".into();
+                                                    log_line("pin снят пользователем");
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if !self.settings_msg.is_empty() {
+                                        ui.label(&self.settings_msg);
+                                    }
+                                });
+                            }
+                        }
                     });
                 });
             return;
@@ -2858,36 +2971,91 @@ impl eframe::App for App {
                 let today = chrono::Local::now().date_naive();
                 let mut copy_req: Option<String> = None;
                 let mut edit_done = false;
-                let mut delete_id: Option<u64> = None;
+                let mut preview = None;
                 let mut confirm_id: Option<u64> = None;
                 let mut shown = 0usize;
                 let mut last_day: Option<chrono::NaiveDate> = None;
+
+                // ряд фильтров по меткам
+                {
+                    let counts = tag_counts(&self.entries);
+                    let inbox_n = self
+                        .entries
+                        .iter()
+                        .filter(|e| TagFilter::Inbox.matches(e))
+                        .count();
+                    let fav_n = self.entries.iter().filter(|e| e.fav).count();
+                    let active = self.tag_filter.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
+                        let mut chip = |ui: &mut egui::Ui, f: TagFilter, n: Option<usize>| {
+                            let mut text = f.label();
+                            if let Some(n) = n {
+                                text = format!("{text} {n}");
+                            }
+                            let on = active == f;
+                            let mut rt = egui::RichText::new(text).size(13.5);
+                            if on {
+                                rt = rt.color(egui::Color32::WHITE);
+                            }
+                            let mut btn = egui::Button::new(rt).corner_radius(10);
+                            if on {
+                                btn = btn.fill(ui.visuals().hyperlink_color);
+                            }
+                            if ui.add(btn).clicked() {
+                                self.tag_filter =
+                                    if on { TagFilter::All } else { f };
+                            }
+                        };
+                        chip(ui, TagFilter::All, None);
+                        chip(ui, TagFilter::Inbox, Some(inbox_n));
+                        chip(ui, TagFilter::Fav, Some(fav_n));
+                        for (t, n) in counts.iter().take(10) {
+                            chip(ui, TagFilter::Tag(t.clone()), Some(*n));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
 
                 let links: Vec<(u64, u64, f32)> = self
                     .merged_links
                     .iter()
                     .map(|&(a, b, sc, _)| (a, b, sc))
                     .collect();
-                let summaries: std::collections::HashMap<u64, String> = self
+                let summaries: std::collections::HashMap<_, _> = self
                     .entries
                     .iter()
                     .map(|e| {
                         let t = chrono::DateTime::from_timestamp(e.ts, 0)
                             .map(|d| d.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
                             .unwrap_or_default();
-                        let words: String = e.text.chars().take(45).collect();
-                        (e.id, format!("{t} — {words}"))
+                        let mut chars = e.text.trim().chars();
+                        let mut title: String = chars.by_ref().take(22).collect();
+                        if chars.next().is_some() { title.push('…'); }
+                        (e.id, (t, title.split_whitespace().collect::<Vec<_>>().join(" ")))
                     })
                     .collect();
                 let scroll_target = self.scroll_to;
                 let mut jump_to: Option<u64> = None;
                 let mut scrolled = false;
+                let tag_filter = self.tag_filter.clone();
+                let all_tags: Vec<String> =
+                    tag_counts(&self.entries).into_iter().map(|(t, _)| t).collect();
+                let quick_tags = recent_tags(&self.entries, 3);
+                let now_ts = chrono::Local::now().timestamp();
+                let mut fav_toggles: Vec<u64> = Vec::new();
+                let mut tag_adds: Vec<(u64, String)> = Vec::new();
+                let mut tag_removes: Vec<(u64, String)> = Vec::new();
+                let mut tag_filter_jump: Option<TagFilter> = None;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for e in &mut self.entries {
                             if !filter.is_empty() && !e.text.to_lowercase().contains(&filter) {
+                                continue;
+                            }
+                            if !tag_filter.matches(e) {
                                 continue;
                             }
                             shown += 1;
@@ -2927,6 +3095,25 @@ impl eframe::App for App {
                                             "Telegram"
                                         });
                                         ui.label(format!("{} с", e.duration));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (star, col) = if e.fav {
+                                                    ("★", egui::Color32::from_rgb(230, 175, 45))
+                                                } else {
+                                                    ("☆", ui.visuals().weak_text_color())
+                                                };
+                                                if ui
+                                                    .add(egui::Button::new(
+                                                        egui::RichText::new(star).size(17.).color(col),
+                                                    ).frame(false))
+                                                    .on_hover_text("избранное")
+                                                    .clicked()
+                                                {
+                                                    fav_toggles.push(e.id);
+                                                }
+                                            },
+                                        );
                                     });
                                     if e.editing {
                                         ui.add(
@@ -2943,26 +3130,125 @@ impl eframe::App for App {
                                             .selectable(true),
                                         );
                                     }
-                                    let e_links = linker::links_of(&links, e.id);
-                                    if !e_links.is_empty() && !e.editing {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Связано:")
-                                                    .small()
-                                                    .weak(),
-                                            );
-                                            for (other, score) in e_links.iter().take(4) {
-                                                if let Some(sum) = summaries.get(other) {
-                                                    let chip = format!("{} ({:.0}%)", sum, score * 100.0);
-                                                    if ui.small_button(chip).clicked() {
-                                                        jump_to = Some(*other);
+                                    // метки записи
+                                    if !e.editing {
+                                        let input_open = self.tag_input_for == Some(e.id);
+                                        let has_tags = !e.tags.is_empty();
+                                        if has_tags || input_open {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = egui::vec2(6., 3.);
+                                                ui.spacing_mut().interact_size.y = 20.;
+                                                for tag in e.tags.clone() {
+                                                    let c = tag_color(&tag);
+                                                    let chip = ui.add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(&tag).size(12.5).color(c),
+                                                        )
+                                                        .corner_radius(9)
+                                                        .frame(true),
+                                                    );
+                                                    if chip.clicked() {
+                                                        tag_filter_jump = Some(TagFilter::Tag(tag.clone()));
                                                     }
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("убрать метку")
+                                                        .clicked()
+                                                    {
+                                                        tag_removes.push((e.id, tag.clone()));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if input_open {
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut self.tag_input)
+                                                    .desired_width(180.)
+                                                    .hint_text("новая метка…"),
+                                            );
+                                            if self.tag_focus_pending {
+                                                resp.request_focus();
+                                                self.tag_focus_pending = false;
+                                            }
+                                            let commit = resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if commit {
+                                                let t = norm_tag(&self.tag_input);
+                                                if !t.is_empty() {
+                                                    tag_adds.push((e.id, t));
+                                                }
+                                                self.tag_input.clear();
+                                                self.tag_input_for = None;
+                                            }
+                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                self.tag_input.clear();
+                                                self.tag_input_for = None;
+                                            }
+                                            // автодополнение существующих + быстрые метки
+                                            let q = norm_tag(&self.tag_input);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = egui::vec2(6., 3.);
+                                                ui.spacing_mut().interact_size.y = 20.;
+                                                let mut shown = 0;
+                                                for t in &all_tags {
+                                                    if shown >= 6 { break; }
+                                                    if e.tags.contains(t) { continue; }
+                                                    if !q.is_empty() && !t.starts_with(&q) { continue; }
+                                                    let c = tag_color(t);
+                                                    if ui.add(egui::Button::new(
+                                                        egui::RichText::new(t).size(12.5).color(c),
+                                                    ).corner_radius(9)).clicked() {
+                                                        tag_adds.push((e.id, t.clone()));
+                                                        self.tag_input.clear();
+                                                        self.tag_input_for = None;
+                                                    }
+                                                    shown += 1;
+                                                }
+                                                // свежим записям — быстрые метки одним кликом
+                                                if q.is_empty() && now_ts - e.ts < 86400 {
+                                                    for t in &quick_tags {
+                                                        if e.tags.contains(t) || all_tags.iter().take(6).any(|x| x == t) { continue; }
+                                                        let c = tag_color(t);
+                                                        if ui.add(egui::Button::new(
+                                                            egui::RichText::new(t).size(12.5).color(c),
+                                                        ).corner_radius(9)).clicked() {
+                                                            tag_adds.push((e.id, t.clone()));
+                                                            self.tag_input.clear();
+                                                            self.tag_input_for = None;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    let mut related = linker::links_of(&links, e.id);
+                                    related.retain(|(id, _)| summaries.contains_key(id));
+                                    if !related.is_empty() && !e.editing {
+                                        let expanded = self.expanded_links.contains(&e.id);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(12., 3.);
+                                            ui.spacing_mut().interact_size.y = 20.;
+                                            ui.weak(format!("Связи · {}", related.len()));
+                                            for &(other, score) in related.iter().take(if expanded { related.len() } else { 2 }) {
+                                                let (date, title) = &summaries[&other];
+                                                let label = if title.is_empty() { date } else { title };
+                                                let link = ui.link(egui::RichText::new(label).size(14.));
+                                                if link.clicked() { jump_to = Some(other); }
+                                                if link.hovered() { preview = Some((link, other, score)); }
+                                            }
+                                            if related.len() > 2 {
+                                                if expanded {
+                                                    if ui.link("Свернуть").clicked() { self.expanded_links.remove(&e.id); }
+                                                } else if ui.link(format!("Ещё {}", related.len() - 2)).clicked() {
+                                                    self.expanded_links.insert(e.id);
                                                 }
                                             }
                                         });
                                     }
+                                    ui.add_space(2.);
                                     ui.horizontal(|ui| {
-                                        if ui.button("Копировать").clicked() {
+                                        let action = |label| egui::Button::new(label).min_size(egui::vec2(96., 32.)).corner_radius(6);
+                                        if ui.add(action("Копировать")).clicked() {
                                             copy_req = Some(e.text.clone());
                                         }
                                         let edit_label = if e.editing {
@@ -2970,31 +3256,35 @@ impl eframe::App for App {
                                         } else {
                                             "Изменить"
                                         };
-                                        if ui.button(edit_label).clicked() {
+                                        if ui.add(action(edit_label)).clicked() {
                                             e.editing = !e.editing;
                                             if !e.editing {
                                                 edit_done = true;
                                             }
                                         }
+                                        if !e.editing {
+                                            let plus = if self.tag_input_for == Some(e.id) {
+                                                "− метка"
+                                            } else {
+                                                "+ метка"
+                                            };
+                                            if ui.add(action(plus)).clicked() {
+                                                if self.tag_input_for == Some(e.id) {
+                                                    self.tag_input_for = None;
+                                                    self.tag_input.clear();
+                                                } else {
+                                                    self.tag_input_for = Some(e.id);
+                                                    self.tag_input.clear();
+                                                    self.tag_focus_pending = true;
+                                                }
+                                            }
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if self.confirm_delete == Some(e.id) {
-                                                    if ui
-                                                        .small_button(
-                                                            egui::RichText::new("точно удалить?")
-                                                                .color(egui::Color32::from_rgb(
-                                                                    240, 90, 90,
-                                                                )),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        delete_id = Some(e.id);
-                                                    }
-                                                    if ui.small_button("отмена").clicked() {
-                                                        confirm_id = Some(0); // сброс
-                                                    }
-                                                } else if ui.small_button("Удалить").clicked() {
+                                                let danger = ui.visuals().error_fg_color;
+                                                if ui.add(egui::Button::new(egui::RichText::new("Удалить").color(danger))
+                                                    .min_size(egui::vec2(96., 32.)).corner_radius(6)).clicked() {
                                                     confirm_id = Some(e.id);
                                                 }
                                             },
@@ -3008,12 +3298,16 @@ impl eframe::App for App {
                             });
                             ui.add_space(2.0);
                         }
-                        if shown == 0 && !filter.is_empty() {
+                        if shown == 0 && (!filter.is_empty() || tag_filter != TagFilter::All) {
                             ui.add_space(30.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("ничего не найдено")
-                                        .color(egui::Color32::GRAY),
+                                    egui::RichText::new(if tag_filter == TagFilter::Inbox && filter.is_empty() {
+                                        "входящие разобраны — всё чисто"
+                                    } else {
+                                        "ничего не найдено"
+                                    })
+                                    .color(egui::Color32::GRAY),
                                 );
                             });
                         }
@@ -3035,18 +3329,49 @@ impl eframe::App for App {
                     ctx.request_repaint();
                     self.journal_dirty = true;
                 }
-                if let Some(cid) = confirm_id {
-                    self.confirm_delete = if cid == 0 { None } else { Some(cid) };
+                let mut tags_changed = false;
+                for id in fav_toggles {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        e.fav = !e.fav;
+                        tags_changed = true;
+                    }
                 }
-                if let Some(did) = delete_id {
-                    self.entries.retain(|e| e.id != did);
-                    self.links_dirty = true;
-                    self.graph_dirty = true;
-                    self.confirm_delete = None;
+                for (id, t) in tag_adds {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        if !e.tags.contains(&t) {
+                            e.tags.push(t);
+                            tags_changed = true;
+                        }
+                    }
+                }
+                for (id, t) in tag_removes {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                        e.tags.retain(|x| x != &t);
+                        tags_changed = true;
+                    }
+                }
+                if tags_changed {
                     self.journal_dirty = true;
-                    self.paste_log = "запись удалена".into();
+                    ctx.request_repaint();
                 }
+                if let Some(f) = tag_filter_jump {
+                    self.tag_filter = f;
+                }
+                if let Some((response, id, score)) = preview {
+                    if let Some(note) = self.entries.iter().find(|e| e.id == id) {
+                        response.on_hover_ui(|ui| {
+                            ui.set_max_width(440.);
+                            ui.weak(format!("{}  ·  {:.0}%", summaries[&id].0, score * 100.));
+                            let mut chars = note.text.chars();
+                            let mut text: String = chars.by_ref().take(600).collect();
+                            if chars.next().is_some() { text.push('…'); }
+                            ui.add(egui::Label::new(egui::RichText::new(text).size(17.)).wrap());
+                        });
+                    }
+                }
+                if confirm_id.is_some() { self.confirm_delete = confirm_id; }
             });
+        self.delete_dialog(ctx);
     }
 }
 
