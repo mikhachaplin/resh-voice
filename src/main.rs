@@ -63,6 +63,9 @@ struct Config {
     /// id новостей, которые пользователь уже видел (для счётчика непрочитанных)
     #[serde(default)]
     news_seen: Vec<String>,
+    /// выбранные пользователем цвета меток: метка → индекс палитры
+    #[serde(default)]
+    tag_colors: std::collections::HashMap<String, u8>,
 }
 
 fn default_true() -> bool {
@@ -133,6 +136,7 @@ fn load_config() -> Config {
         pin_declined: false,
         semantic_links: false,
         news_seen: Vec::new(),
+        tag_colors: Default::default(),
     }
 }
 
@@ -242,7 +246,19 @@ fn norm_tag(s: &str) -> String {
 }
 
 /// Цвет метки: детерминированный оттенок из хэша строки, читаемый на обеих темах.
-fn tag_color(tag: &str) -> egui::Color32 {
+/// Предложенные цвета меток — оттенки, читаемые текстом на обеих темах.
+const TAG_PALETTE_HUES: [f32; 8] = [0.58, 0.33, 0.13, 0.0, 0.72, 0.87, 0.47, 0.07];
+
+fn palette_color(i: u8) -> egui::Color32 {
+    let hue = TAG_PALETTE_HUES[(i as usize) % TAG_PALETTE_HUES.len()];
+    egui::ecolor::Hsva::new(hue, 0.55, 0.74, 1.0).into()
+}
+
+/// Цвет метки: выбранный пользователем из палитры, иначе детерминированный оттенок из хэша строки.
+fn tag_color(tag: &str, colors: &std::collections::HashMap<String, u8>) -> egui::Color32 {
+    if let Some(&i) = colors.get(tag) {
+        return palette_color(i);
+    }
     let mut h: u32 = 5381;
     for b in tag.bytes() {
         h = h.wrapping_mul(33).wrapping_add(b as u32);
@@ -557,6 +573,7 @@ struct App {
     tag_input_for: Option<u64>,
     tag_input: String,
     tag_focus_pending: bool,
+    tag_color_pick: u8,
     tag_delete_confirm: Option<String>,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
@@ -915,6 +932,7 @@ impl App {
             tag_input_for: None,
             tag_input: String::new(),
             tag_focus_pending: false,
+            tag_color_pick: 0,
             tag_delete_confirm: None,
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
@@ -1039,6 +1057,7 @@ impl App {
         let all_tags: Vec<String> =
             tag_counts(&self.entries).into_iter().map(|(t, _)| t).collect();
         let quick = recent_tags(&self.entries, 4);
+        let tag_colors = self.cfg.tag_colors.clone();
         let mut close = false;
         let modal = egui::Modal::new("tag_dialog".into()).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -1059,7 +1078,7 @@ impl App {
                         ui.weak("меток пока нет");
                     }
                     for tag in e.tags.clone() {
-                        let c = tag_color(&tag);
+                        let c = tag_color(&tag, &tag_colors);
                         if ui
                             .add(egui::Button::new(
                                 egui::RichText::new(format!("{tag}  ×")).color(c),
@@ -1081,24 +1100,50 @@ impl App {
             ui.add_space(4.0);
 
             // создание / привязка
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.tag_input)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("новая или существующая метка…"),
-            );
-            if self.tag_focus_pending {
-                resp.request_focus();
-                self.tag_focus_pending = false;
-            }
-            let commit = resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let mut add: Option<String> = None;
-            if commit {
-                let t = norm_tag(&self.tag_input);
-                if !t.is_empty() {
-                    add = Some(t);
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.tag_input)
+                        .desired_width(190.0)
+                        .hint_text("новая или существующая метка…"),
+                );
+                if self.tag_focus_pending {
+                    resp.request_focus();
+                    self.tag_focus_pending = false;
                 }
-            }
+                let commit = resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if commit {
+                    let t = norm_tag(&self.tag_input);
+                    if !t.is_empty() {
+                        add = Some(t);
+                    }
+                }
+                ui.label(egui::RichText::new("Enter — добавить").small().weak());
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(egui::RichText::new("цвет новой метки:").small().weak());
+                for i in 0..TAG_PALETTE_HUES.len() as u8 {
+                    let (rect, sw) = ui.allocate_exact_size(
+                        egui::vec2(20.0, 20.0),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().circle_filled(rect.center(), 7.0, palette_color(i));
+                    if self.tag_color_pick == i {
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            9.0,
+                            egui::Stroke::new(1.8, ui.visuals().text_color()),
+                        );
+                    }
+                    if sw.clicked() {
+                        self.tag_color_pick = i;
+                    }
+                    sw.on_hover_text("выбрать этот цвет для создаваемой метки");
+                }
+            });
             ui.add_space(4.0);
             let q = norm_tag(&self.tag_input);
             ui.horizontal_wrapped(|ui| {
@@ -1125,7 +1170,7 @@ impl App {
                 for t in suggest {
                     if shown >= 8 { break; }
                     if cur.contains(&t) { continue; }
-                    let c = tag_color(&t);
+                    let c = tag_color(&t, &tag_colors);
                     if ui
                         .add(egui::Button::new(egui::RichText::new(&t).color(c)).corner_radius(9))
                         .clicked()
@@ -1139,11 +1184,18 @@ impl App {
                 }
             });
             if let Some(t) = add {
+                let is_new = !all_tags.contains(&t);
                 if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                     if !e.tags.contains(&t) {
-                        e.tags.push(t);
+                        e.tags.push(t.clone());
                         self.journal_dirty = true;
                     }
+                }
+                if is_new {
+                    self.cfg.tag_colors.insert(t, self.tag_color_pick);
+                    save_config(&self.cfg);
+                    self.tag_color_pick =
+                        (self.tag_color_pick + 1) % TAG_PALETTE_HUES.len() as u8;
                 }
                 self.tag_input.clear();
                 self.tag_focus_pending = true;
@@ -1192,6 +1244,9 @@ impl App {
             for e in &mut self.entries {
                 e.tags.retain(|t| t != &tag);
             }
+            if self.cfg.tag_colors.remove(&tag).is_some() {
+                save_config(&self.cfg);
+            }
             if self.tag_filter == TagFilter::Tag(tag.clone()) {
                 self.tag_filter = TagFilter::All;
             }
@@ -1224,6 +1279,7 @@ impl App {
             .iter()
             .filter_map(|e| e.tags.first().map(|t| (e.id, t.clone())))
             .collect();
+        let tag_colors = self.cfg.tag_colors.clone();
         let edges: Vec<(u64, u64, f32, bool)> = self
             .merged_links
             .iter()
@@ -1508,7 +1564,7 @@ impl App {
                 let hovered = node_resp.hovered();
                 let is_sel = selected == Some(*id);
                 let is_src = linking == Some(*id);
-                let tagged_col = first_tag.get(id).map(|t| tag_color(t));
+                let tagged_col = first_tag.get(id).map(|t| tag_color(t, &tag_colors));
                 let color = if is_src {
                     egui::Color32::from_rgb(120, 220, 130)
                 } else if is_sel || hovered {
@@ -2530,18 +2586,20 @@ impl eframe::App for App {
                                     ).size(16.5).strong());
                                     ui.add_space(8.0);
                                 });
-                                for line in [
-                                    "•   диктовка с микрофона в любое поле ввода — по горячей клавише",
-                                    "•   голосовые из Telegram превращаются в заметки на вашем ПК",
-                                    "•   журнал с поиском, метками и графом связей между записями",
-                                    "•   всё работает локально: без облаков, журнал под шифрованием",
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(14.0);
-                                        ui.label(egui::RichText::new(line).size(14.));
-                                    });
-                                    ui.add_space(2.0);
-                                }
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    for line in [
+                                        "•  диктовка с микрофона в любое поле ввода — по горячей клавише",
+                                        "•  голосовые из Telegram превращаются в заметки на вашем ПК",
+                                        "•  журнал с поиском, метками и графом связей между записями",
+                                        "•  всё работает локально: без облаков, журнал под шифрованием",
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(10.0);
+                                            ui.label(egui::RichText::new(line).size(13.5));
+                                        });
+                                    }
+                                });
                             });
                             ui.add_space(12.0);
 
@@ -2986,6 +3044,7 @@ impl eframe::App for App {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.heading("Метки");
+                                    let tag_colors = self.cfg.tag_colors.clone();
                                     let counts = tag_counts(&self.entries);
                                     if counts.is_empty() {
                                         ui.label(egui::RichText::new(
@@ -2994,7 +3053,7 @@ impl eframe::App for App {
                                     } else {
                                         for (t, n) in counts {
                                             ui.horizontal(|ui| {
-                                                let c = tag_color(&t);
+                                                let c = tag_color(&t, &tag_colors);
                                                 ui.label(egui::RichText::new(&t).color(c));
                                                 ui.weak(format!("— {n} {}", if n == 1 { "запись" } else if n < 5 { "записи" } else { "записей" }));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3257,6 +3316,7 @@ impl eframe::App for App {
                 let all_tags: Vec<String> =
                     tag_counts(&self.entries).into_iter().map(|(t, _)| t).collect();
                 let quick_tags = recent_tags(&self.entries, 3);
+                let tag_colors = self.cfg.tag_colors.clone();
                 let now_ts = chrono::Local::now().timestamp();
                 let mut fav_toggles: Vec<u64> = Vec::new();
                 let mut tag_adds: Vec<(u64, String)> = Vec::new();
@@ -3351,7 +3411,7 @@ impl eframe::App for App {
                                             ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
                                             ui.spacing_mut().interact_size.y = 20.;
                                             for tag in e.tags.clone() {
-                                                let c = tag_color(&tag);
+                                                let c = tag_color(&tag, &tag_colors);
                                                 let chip = ui.add(
                                                     egui::Button::new(
                                                         egui::RichText::new(&tag).size(12.5).color(c),
@@ -3365,9 +3425,10 @@ impl eframe::App for App {
                                                 chip.on_hover_text("клик — фильтр по метке");
                                             }
                                             let plus = ui.add(
-                                                egui::Button::new(egui::RichText::new("+ метка").size(12.5))
-                                                    .corner_radius(9)
-                                                    .frame(false),
+                                                egui::Button::new(
+                                                    egui::RichText::new("+ метка").size(12.5).weak(),
+                                                )
+                                                .corner_radius(9),
                                             );
                                             if plus.clicked() {
                                                 self.tag_input_for = Some(e.id);
