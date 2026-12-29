@@ -553,6 +553,7 @@ struct App {
     expanded_links: std::collections::HashSet<u64>,
     tag_filter: TagFilter,
     graph_scope: TagFilter,
+    graph_pos_cache: std::collections::HashMap<String, std::collections::HashMap<u64, egui::Pos2>>,
     tag_input_for: Option<u64>,
     tag_input: String,
     tag_focus_pending: bool,
@@ -909,6 +910,7 @@ impl App {
             expanded_links: Default::default(),
             tag_filter: TagFilter::All,
             graph_scope: TagFilter::All,
+            graph_pos_cache: Default::default(),
             tag_input_for: None,
             tag_input: String::new(),
             tag_focus_pending: false,
@@ -1106,7 +1108,20 @@ impl App {
                                 });
                             if let Some(f) = picked {
                                 if f != self.graph_scope {
+                                    // раскладка хранится отдельно для каждой области:
+                                    // фильтрованный граф строится компактно, а полный
+                                    // не теряет ручную расстановку
+                                    let old_key = self.graph_scope.label();
+                                    self.graph_pos_cache
+                                        .insert(old_key, self.graph_pos.clone());
                                     self.graph_scope = f;
+                                    let key = self.graph_scope.label();
+                                    self.graph_pos = self
+                                        .graph_pos_cache
+                                        .get(&key)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    self.graph_dirty = true;
                                     self.graph_fit = 0.0;
                                 }
                             }
@@ -2979,11 +2994,6 @@ impl eframe::App for App {
                 // ряд фильтров по меткам
                 {
                     let counts = tag_counts(&self.entries);
-                    let inbox_n = self
-                        .entries
-                        .iter()
-                        .filter(|e| TagFilter::Inbox.matches(e))
-                        .count();
                     let fav_n = self.entries.iter().filter(|e| e.fav).count();
                     let active = self.tag_filter.clone();
                     ui.horizontal_wrapped(|ui| {
@@ -3008,7 +3018,6 @@ impl eframe::App for App {
                             }
                         };
                         chip(ui, TagFilter::All, None);
-                        chip(ui, TagFilter::Inbox, Some(inbox_n));
                         chip(ui, TagFilter::Fav, Some(fav_n));
                         for (t, n) in counts.iter().take(10) {
                             chip(ui, TagFilter::Tag(t.clone()), Some(*n));
@@ -3130,73 +3139,94 @@ impl eframe::App for App {
                                             .selectable(true),
                                         );
                                     }
-                                    // метки записи
+                                    // метки записи: чипы + ввод прямо в строке
                                     if !e.editing {
                                         let input_open = self.tag_input_for == Some(e.id);
-                                        let has_tags = !e.tags.is_empty();
-                                        if has_tags || input_open {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing = egui::vec2(6., 3.);
-                                                ui.spacing_mut().interact_size.y = 20.;
-                                                for tag in e.tags.clone() {
-                                                    let c = tag_color(&tag);
-                                                    let chip = ui.add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(&tag).size(12.5).color(c),
-                                                        )
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
+                                            ui.spacing_mut().interact_size.y = 20.;
+                                            for tag in e.tags.clone() {
+                                                let c = tag_color(&tag);
+                                                let chip = ui.add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(format!("{tag} ×")).size(12.5).color(c),
+                                                    )
+                                                    .corner_radius(9)
+                                                    .frame(true),
+                                                );
+                                                if chip.clicked() {
+                                                    tag_filter_jump = Some(TagFilter::Tag(tag.clone()));
+                                                }
+                                                if chip.secondary_clicked() {
+                                                    tag_removes.push((e.id, tag.clone()));
+                                                }
+                                                chip.on_hover_text("клик — фильтр, правый клик — убрать");
+                                            }
+                                            if input_open {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(&mut self.tag_input)
+                                                        .desired_width(130.)
+                                                        .hint_text("метка…"),
+                                                );
+                                                if self.tag_focus_pending {
+                                                    resp.request_focus();
+                                                    self.tag_focus_pending = false;
+                                                }
+                                                let commit = resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                if commit {
+                                                    let t = norm_tag(&self.tag_input);
+                                                    if !t.is_empty() {
+                                                        tag_adds.push((e.id, t));
+                                                    }
+                                                    self.tag_input.clear();
+                                                    self.tag_input_for = None;
+                                                }
+                                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                    self.tag_input.clear();
+                                                    self.tag_input_for = None;
+                                                }
+                                            } else {
+                                                let plus = ui.add(
+                                                    egui::Button::new(egui::RichText::new("+ метка").size(12.5))
                                                         .corner_radius(9)
-                                                        .frame(true),
-                                                    );
-                                                    if chip.clicked() {
-                                                        tag_filter_jump = Some(TagFilter::Tag(tag.clone()));
-                                                    }
-                                                    if ui
-                                                        .small_button("×")
-                                                        .on_hover_text("убрать метку")
-                                                        .clicked()
-                                                    {
-                                                        tag_removes.push((e.id, tag.clone()));
-                                                    }
+                                                        .frame(false),
+                                                );
+                                                if plus.clicked() {
+                                                    self.tag_input_for = Some(e.id);
+                                                    self.tag_input.clear();
+                                                    self.tag_focus_pending = true;
                                                 }
-                                            });
-                                        }
+                                            }
+                                        });
                                         if input_open {
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut self.tag_input)
-                                                    .desired_width(180.)
-                                                    .hint_text("новая метка…"),
-                                            );
-                                            if self.tag_focus_pending {
-                                                resp.request_focus();
-                                                self.tag_focus_pending = false;
-                                            }
-                                            let commit = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            if commit {
-                                                let t = norm_tag(&self.tag_input);
-                                                if !t.is_empty() {
-                                                    tag_adds.push((e.id, t));
-                                                }
-                                                self.tag_input.clear();
-                                                self.tag_input_for = None;
-                                            }
-                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                                self.tag_input.clear();
-                                                self.tag_input_for = None;
-                                            }
-                                            // автодополнение существующих + быстрые метки
+                                            // подсказки: существующие метки по фильтру ввода,
+                                            // свежим записям — недавно использованные первыми
                                             let q = norm_tag(&self.tag_input);
                                             ui.horizontal_wrapped(|ui| {
-                                                ui.spacing_mut().item_spacing = egui::vec2(6., 3.);
+                                                ui.spacing_mut().item_spacing = egui::vec2(5., 3.);
                                                 ui.spacing_mut().interact_size.y = 20.;
-                                                let mut shown = 0;
+                                                let mut suggest: Vec<String> = Vec::new();
+                                                if q.is_empty() && now_ts - e.ts < 86400 {
+                                                    for t in &quick_tags {
+                                                        if !suggest.contains(t) {
+                                                            suggest.push(t.clone());
+                                                        }
+                                                    }
+                                                }
                                                 for t in &all_tags {
-                                                    if shown >= 6 { break; }
-                                                    if e.tags.contains(t) { continue; }
                                                     if !q.is_empty() && !t.starts_with(&q) { continue; }
-                                                    let c = tag_color(t);
+                                                    if !suggest.contains(t) {
+                                                        suggest.push(t.clone());
+                                                    }
+                                                }
+                                                let mut shown = 0;
+                                                for t in suggest {
+                                                    if shown >= 6 { break; }
+                                                    if e.tags.contains(&t) { continue; }
+                                                    let c = tag_color(&t);
                                                     if ui.add(egui::Button::new(
-                                                        egui::RichText::new(t).size(12.5).color(c),
+                                                        egui::RichText::new(&t).size(12.5).color(c),
                                                     ).corner_radius(9)).clicked() {
                                                         tag_adds.push((e.id, t.clone()));
                                                         self.tag_input.clear();
@@ -3204,19 +3234,8 @@ impl eframe::App for App {
                                                     }
                                                     shown += 1;
                                                 }
-                                                // свежим записям — быстрые метки одним кликом
-                                                if q.is_empty() && now_ts - e.ts < 86400 {
-                                                    for t in &quick_tags {
-                                                        if e.tags.contains(t) || all_tags.iter().take(6).any(|x| x == t) { continue; }
-                                                        let c = tag_color(t);
-                                                        if ui.add(egui::Button::new(
-                                                            egui::RichText::new(t).size(12.5).color(c),
-                                                        ).corner_radius(9)).clicked() {
-                                                            tag_adds.push((e.id, t.clone()));
-                                                            self.tag_input.clear();
-                                                            self.tag_input_for = None;
-                                                        }
-                                                    }
+                                                if shown == 0 && !q.is_empty() {
+                                                    ui.weak(format!("Enter — создать «{q}»"));
                                                 }
                                             });
                                         }
@@ -3262,23 +3281,6 @@ impl eframe::App for App {
                                                 edit_done = true;
                                             }
                                         }
-                                        if !e.editing {
-                                            let plus = if self.tag_input_for == Some(e.id) {
-                                                "− метка"
-                                            } else {
-                                                "+ метка"
-                                            };
-                                            if ui.add(action(plus)).clicked() {
-                                                if self.tag_input_for == Some(e.id) {
-                                                    self.tag_input_for = None;
-                                                    self.tag_input.clear();
-                                                } else {
-                                                    self.tag_input_for = Some(e.id);
-                                                    self.tag_input.clear();
-                                                    self.tag_focus_pending = true;
-                                                }
-                                            }
-                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -3302,11 +3304,7 @@ impl eframe::App for App {
                             ui.add_space(30.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new(if tag_filter == TagFilter::Inbox && filter.is_empty() {
-                                        "входящие разобраны — всё чисто"
-                                    } else {
-                                        "ничего не найдено"
-                                    })
+                                    egui::RichText::new("ничего не найдено")
                                     .color(egui::Color32::GRAY),
                                 );
                             });
