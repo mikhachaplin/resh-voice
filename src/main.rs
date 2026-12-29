@@ -1245,12 +1245,34 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Готово").clicked() {
+                let label = if norm_tag(&self.tag_input).is_empty() {
+                    "Готово".to_string()
+                } else {
+                    format!("Создать «{}» и закрыть", norm_tag(&self.tag_input))
+                };
+                if ui.button(label).clicked() {
                     close = true;
                 }
             });
         });
         if close || modal.should_close() {
+            // «Готово» с непустым полем — сначала создаём/привязываем введённую метку
+            let t = norm_tag(&self.tag_input);
+            if close && !t.is_empty() {
+                let is_new = !all_tags.contains(&t);
+                if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+                    if !e.tags.contains(&t) {
+                        e.tags.push(t.clone());
+                        self.journal_dirty = true;
+                    }
+                }
+                if is_new {
+                    self.cfg.tag_colors.insert(t, self.tag_color_pick);
+                    save_config(&self.cfg);
+                    self.tag_color_pick =
+                        (self.tag_color_pick + 1) % TAG_PALETTE_HUES.len() as u8;
+                }
+            }
             self.tag_input_for = None;
             self.tag_input.clear();
             ctx.request_repaint();
