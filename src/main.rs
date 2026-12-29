@@ -45,6 +45,9 @@ struct Config {
     hotkey: String,
     #[serde(default = "default_lock_hotkey")]
     lock_hotkey: String,
+    /// основная область графа: "" = весь граф, "fav", "tag:<имя>"
+    #[serde(default)]
+    graph_home: String,
     #[serde(default = "default_hotkey_mode")]
     hotkey_mode: String,
     #[serde(default)]
@@ -137,6 +140,7 @@ fn load_config() -> Config {
         pin_auth: String::new(),
         hotkey: default_hotkey(),
         lock_hotkey: default_lock_hotkey(),
+        graph_home: String::new(),
         hotkey_mode: default_hotkey_mode(),
         mic_device: String::new(),
         pin_declined: false,
@@ -811,6 +815,8 @@ struct App {
     // захват сочетания «как в играх»
     capture: Option<HkCapture>,
     capture_armed: bool,
+    /// фильтр журнала по дате (локальный день)
+    date_filter: Option<chrono::NaiveDate>,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
@@ -890,6 +896,21 @@ fn hk_vk_name(vk: u32) -> Option<String> {
         0x70..=0x7B => Some(format!("F{}", vk - 0x70 + 1)),
         0x20 => Some("Space".to_string()),
         _ => None,
+    }
+}
+
+/// Расшифровка настройки основной области графа; отсутствующая метка → весь граф.
+fn graph_home_filter(cfg: &Config, entries: &[Entry]) -> TagFilter {
+    if cfg.graph_home == "fav" {
+        TagFilter::Fav
+    } else if let Some(t) = cfg.graph_home.strip_prefix("tag:") {
+        if entries.iter().any(|e| e.tags.iter().any(|x| x == t)) {
+            TagFilter::Tag(t.to_string())
+        } else {
+            TagFilter::All
+        }
+    } else {
+        TagFilter::All
     }
 }
 
@@ -1222,6 +1243,7 @@ impl App {
             lock_hotkey_active: String::new(),
             capture: None,
             capture_armed: false,
+            date_filter: None,
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
@@ -1650,6 +1672,10 @@ impl App {
                 if self.graph_scope == TagFilter::Tag(orig.clone()) {
                     self.graph_scope = TagFilter::Tag(new.clone());
                 }
+                if self.cfg.graph_home == format!("tag:{orig}") {
+                    self.cfg.graph_home = format!("tag:{new}");
+                    save_config(&self.cfg);
+                }
                 self.graph_pos_cache.remove(&TagFilter::Tag(orig.clone()).label());
                 self.graph_pos_cache.remove(&TagFilter::Tag(new).label());
             }
@@ -1661,8 +1687,6 @@ impl App {
         }
     }
 
-    /// Правая панель связей поверх журнала: список связанных записей с поиском,
-    /// просмотр записей с «проваливанием» по цепочке связей.
     /// Всплывающее уведомление о новой версии при запуске.
     /// Появляется только когда обновление реально есть; при отсутствии связи
     /// или если версия последняя — тишина.
@@ -1769,6 +1793,31 @@ impl App {
         if !open {
             self.upd_notify = false;
         }
+    }
+
+    /// Переключение области графа с сохранением раскладки каждой области по отдельности.
+    fn set_graph_scope(&mut self, f: TagFilter) {
+        if f == self.graph_scope {
+            return;
+        }
+        let old_key = self.graph_scope.label();
+        self.graph_pos_cache.insert(old_key, self.graph_pos.clone());
+        self.graph_scope = f;
+        let key = self.graph_scope.label();
+        self.graph_pos = self
+            .graph_pos_cache
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        self.graph_dirty = true;
+        self.graph_fit = 0.0;
+    }
+
+    /// Переход в граф — всегда открывается основная область из настроек.
+    fn open_graph(&mut self) {
+        let f = graph_home_filter(&self.cfg, &self.entries);
+        self.set_graph_scope(f);
+        self.view_graph = true;
     }
 
     /// Держит глобальный слушатель хоткея блокировки в соответствии с конфигом:
@@ -1914,6 +1963,8 @@ impl App {
         }
     }
 
+    /// Правая панель связей поверх журнала: список связанных записей с поиском,
+    /// просмотр записей с «проваливанием» по цепочке связей.
     fn link_panel_ui(&mut self, ctx: &egui::Context) {
         if self.link_panel.is_none() {
             return;
@@ -2157,24 +2208,11 @@ impl App {
                                         }
                                     }
                                 });
+                            // раскладка хранится отдельно для каждой области:
+                            // фильтрованный граф строится компактно, а полный
+                            // не теряет ручную расстановку
                             if let Some(f) = picked {
-                                if f != self.graph_scope {
-                                    // раскладка хранится отдельно для каждой области:
-                                    // фильтрованный граф строится компактно, а полный
-                                    // не теряет ручную расстановку
-                                    let old_key = self.graph_scope.label();
-                                    self.graph_pos_cache
-                                        .insert(old_key, self.graph_pos.clone());
-                                    self.graph_scope = f;
-                                    let key = self.graph_scope.label();
-                                    self.graph_pos = self
-                                        .graph_pos_cache
-                                        .get(&key)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    self.graph_dirty = true;
-                                    self.graph_fit = 0.0;
-                                }
+                                self.set_graph_scope(f);
                             }
                         }
                     });
@@ -3866,6 +3904,71 @@ impl eframe::App for App {
                             SettingsPage::Journal => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.heading("Граф");
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Основная метка");
+                                        let counts = tag_counts(&self.entries);
+                                        let cur = if self.cfg.graph_home.is_empty() {
+                                            "Весь граф".to_string()
+                                        } else if self.cfg.graph_home == "fav" {
+                                            "★ Избранное".to_string()
+                                        } else {
+                                            self.cfg.graph_home
+                                                .strip_prefix("tag:")
+                                                .unwrap_or("")
+                                                .to_string()
+                                        };
+                                        let mut home: Option<String> = None;
+                                        egui::ComboBox::from_id_salt("graph_home")
+                                            .selected_text(cur)
+                                            .width(200.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.cfg.graph_home.is_empty(),
+                                                        "Весь граф",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    home = Some(String::new());
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        self.cfg.graph_home == "fav",
+                                                        "★ Избранное",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    home = Some("fav".to_string());
+                                                }
+                                                if !counts.is_empty() {
+                                                    ui.separator();
+                                                    for (t, _) in counts.iter().take(20) {
+                                                        let key = format!("tag:{t}");
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.cfg.graph_home == key,
+                                                                t,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            home = Some(key);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        if let Some(h) = home {
+                                            self.cfg.graph_home = h;
+                                            save_config(&self.cfg);
+                                        }
+                                    });
+                                    ui.label(egui::RichText::new(
+                                        "Граф будет открываться сразу в этой области — не придётся переключать каждый раз."
+                                    ).small().weak());
+                                });
+
+                                appearance::card(ui).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.heading("Связи между записями");
                                     ui.horizontal(|ui| {
                                         appearance::field(ui, "Автосвязывание");
@@ -4127,17 +4230,75 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     if ui.button("Граф").clicked() {
-                        self.view_graph = true;
+                        self.open_graph();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.filter.is_empty() && ui.button("Сбросить").clicked() {
+                        if (!self.filter.is_empty() || self.date_filter.is_some())
+                            && ui.button("Сбросить").clicked()
+                        {
                             self.filter.clear();
+                            self.date_filter = None;
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
-                                .desired_width(230.0)
+                                .desired_width(160.0)
                                 .hint_text("Поиск в расшифровках"),
                         );
+                        // фильтр по дате: список дней с количеством заметок
+                        let today = chrono::Local::now().date_naive();
+                        let yesterday = today.pred_opt().unwrap_or(today);
+                        let day_label = |d: chrono::NaiveDate| {
+                            if d == today {
+                                "сегодня".to_string()
+                            } else if d == yesterday {
+                                "вчера".to_string()
+                            } else {
+                                d.format("%d.%m.%Y").to_string()
+                            }
+                        };
+                        let sel_text = match self.date_filter {
+                            None => "все даты".to_string(),
+                            Some(d) => day_label(d),
+                        };
+                        let mut dates: Vec<(chrono::NaiveDate, usize)> = Vec::new();
+                        for e in &self.entries {
+                            if let Some(d) = chrono::DateTime::from_timestamp(e.ts, 0)
+                                .map(|t| t.with_timezone(&chrono::Local).date_naive())
+                            {
+                                if let Some(x) = dates.iter_mut().find(|(dd, _)| *dd == d) {
+                                    x.1 += 1;
+                                } else {
+                                    dates.push((d, 1));
+                                }
+                            }
+                        }
+                        let mut picked: Option<Option<chrono::NaiveDate>> = None;
+                        egui::ComboBox::from_id_salt("date_filter")
+                            .selected_text(sel_text)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(self.date_filter.is_none(), "все даты")
+                                    .clicked()
+                                {
+                                    picked = Some(None);
+                                }
+                                if !dates.is_empty() {
+                                    ui.separator();
+                                    for (d, n) in &dates {
+                                        let row = format!("{} · {}", day_label(*d), n);
+                                        if ui
+                                            .selectable_label(self.date_filter == Some(*d), row)
+                                            .clicked()
+                                        {
+                                            picked = Some(Some(*d));
+                                        }
+                                    }
+                                }
+                            });
+                        if let Some(p) = picked {
+                            self.date_filter = p;
+                        }
                     });
                 });
                 ui.separator();
@@ -4251,6 +4412,7 @@ impl eframe::App for App {
                 let mut tag_adds: Vec<(u64, String)> = Vec::new();
                 let mut tag_removes: Vec<(u64, String)> = Vec::new();
                 let mut tag_filter_jump: Option<TagFilter> = None;
+                let date_f = self.date_filter;
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -4262,10 +4424,15 @@ impl eframe::App for App {
                             if !tag_filter.matches(e) {
                                 continue;
                             }
-                            shown += 1;
                             let dt_local = chrono::DateTime::from_timestamp(e.ts, 0)
                                 .map(|t| t.with_timezone(&chrono::Local));
                             let day = dt_local.map(|d| d.date_naive());
+                            if let Some(df) = date_f {
+                                if day != Some(df) {
+                                    continue;
+                                }
+                            }
+                            shown += 1;
                             if day != last_day {
                                 last_day = day;
                                 let label = match day {
@@ -4418,7 +4585,7 @@ impl eframe::App for App {
                             });
                             ui.add_space(2.0);
                         }
-                        if shown == 0 && (!filter.is_empty() || tag_filter != TagFilter::All) {
+                        if shown == 0 && (!filter.is_empty() || tag_filter != TagFilter::All || date_f.is_some()) {
                             ui.add_space(30.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
