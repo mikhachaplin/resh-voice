@@ -1,5 +1,102 @@
 # Resh Voice
 
+**Local voice typing for Windows.** Speak — and the text appears in whatever input field is active in any application. Recognition runs entirely on your machine: no audio ever leaves for the cloud.
+
+[Русская версия ниже / Russian version below](#-русская-версия)
+
+## What it solves
+
+Voice typing on Windows without cloud services:
+
+- **Microphone dictation** into any field of any application — one hotkey (`Ctrl+Shift+D` by default), text is inserted automatically.
+- **Telegram bot voice messages** — dictate from your phone; transcriptions land in the same journal.
+- **A journal of all transcriptions** — a personal database of voice notes with search, editing, linking and an Obsidian-style link graph.
+- **Privacy by default** — audio never leaves the computer, and the journal can be encrypted with a passcode (AES-256-GCM).
+
+Cloud speech services (Google, Yandex) send your voice to third parties and charge subscriptions; the built-in Windows voice typing is limited and keeps no history. Resh Voice is a fully local alternative with no subscriptions.
+
+## Key features
+
+### Input
+
+- **Hotkey, two modes**: toggle (press — recording, press again — stop) and hold (records while held). Configurable combination.
+- **Auto-paste** into the active field via emulated Ctrl+V with focus returned to the original window (can be disabled — text then only goes to the journal).
+- **Floating recording overlay** above all windows: live voice-level indicator, stop button.
+- **Telegram bot as a second microphone**: voice messages sent to the bot are transcribed on the computer and added to the journal. Owner binding: the first person to message the bot becomes the owner, everyone else is ignored.
+
+### Journal
+
+- Search, edit, delete, copy entries.
+- **JSON export/import** — migration between machines with content-based deduplication.
+- **Automatic links between entries** — a pure-Rust lexical engine (character trigrams + token overlap): catches Russian/Ukrainian morphology with zero neural networks, zero weight, instant results. Linking threshold is adjustable.
+- **Optional semantic model** — downloadable neural embeddings (~120 MB) that also link synonyms and rephrasing; enabled in settings.
+- **Obsidian-style link graph**: force-directed layout, wheel/`+`/`−` zoom, map panning, entry card floating over the graph. Manual links are created by clicks and are never removed by recomputation; automatic ones can be hidden permanently.
+
+### Other
+
+- **In-app product news** — a feed from resh-team.ru with a disk cache (works offline).
+- **Journal encryption**: AES-256-GCM, key derived from the passcode; lock button, unlock by entering the code.
+- **System tray**: minimize to tray, single instance.
+- Themes, microphone selection, recognition language (Russian/English/Ukrainian).
+
+## Technologies
+
+| Component | Technology |
+|---|---|
+| Language | **Rust** (stable, GNU toolchain build on Windows) |
+| UI | **egui / eframe** — native immediate-mode GUI, deferred viewport for the overlay |
+| Speech recognition | **tinyasr** (Telegram TinyASR) — local ASR, ~45x realtime on CPU, no GPU |
+| VAD | **silero-vad** (ONNX) |
+| Audio capture | **cpal** / WASAPI, resampling with **rubato** |
+| Opus decoding | **opus-pure** (pure Rust) — no external dependencies, ffmpeg fully eliminated |
+| Semantic links (optional) | quantized multilingual embedding model downloaded on demand |
+| Telegram API | long polling, outbound-only — no open ports required |
+| Auto-paste | **enigo** + Win32 (AttachThreadInput/SetForegroundWindow) |
+| Hotkey | Win32 RegisterHotKey on a dedicated thread |
+| Encryption | AES-256-GCM, keys derived via SHA-256 with domain separation |
+| News backend | Node.js/Express + SQLite at resh-team.ru |
+
+The whole distribution is **a single exe (~9.5 MB) + models folder (~41 MB)** — no external dependencies to install.
+
+## Build
+
+Requires Rust with the `stable-x86_64-pc-windows-gnu` toolchain:
+
+```bash
+rustup run stable-x86_64-pc-windows-gnu cargo build --release
+```
+
+Place the `models/` folder next to the exe: `en-ru-uk.tzf` (recognition model, ru/en/uk) and `silero_vad.onnx` (voice activity detection).
+
+## Usage
+
+1. Run `resh-voice.exe`. On first launch it offers to protect the journal with a passcode (you can skip — it won't ask again; can be enabled later in settings).
+2. Microphone dictation works immediately: `Ctrl+Shift+D` — start/stop.
+3. For Telegram input: paste a bot token in settings, message the bot — you become the owner.
+4. Top tabs: **Journal · News · Settings · About**; the graph opens from the journal.
+
+## Code structure
+
+```
+src/
+  main.rs       — application, all screens, journal, graph, settings
+  appearance.rs — themes
+  audio.rs      — audio pipeline
+  mic.rs        — microphone capture, resampling, signal level
+  telegram.rs   — Telegram bot (long polling)
+  hotkey.rs     — Win32 global hotkey
+  paste.rs      — auto-paste into the active field
+  linker.rs     — entry linking engine
+  crypto.rs     — passcode/journal encryption
+  tray.rs       — system tray
+```
+
+Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-journal.bin` (journal, optionally encrypted), `dictaphone-links.json` (manual links), `resh-voice-news.json` (news cache).
+
+---
+
+# 🇷🇺 Русская версия
+
 **Локальный голосовой ввод текста для Windows.** Диктуете голосом — текст появляется в любом активном поле ввода любого приложения. Распознавание работает полностью на вашем компьютере: никакие записи не уходят в облако.
 
 ## Какую задачу решает

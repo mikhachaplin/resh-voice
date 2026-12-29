@@ -11,6 +11,7 @@ mod hotkey;
 mod linker;
 mod mic;
 mod paste;
+mod semantic;
 mod telegram;
 mod tray;
 
@@ -54,6 +55,9 @@ struct Config {
     /// пользователь отказался от кода защиты при первом запуске — больше не спрашивать
     #[serde(default)]
     pin_declined: bool,
+    /// семантические связи: докачиваемая модель эмбеддингов для синонимов и перефразов
+    #[serde(default)]
+    semantic_links: bool,
 }
 
 fn default_true() -> bool {
@@ -122,6 +126,7 @@ fn load_config() -> Config {
         hotkey_mode: default_hotkey_mode(),
         mic_device: String::new(),
         pin_declined: false,
+        semantic_links: false,
     }
 }
 
@@ -466,6 +471,10 @@ struct App {
     merged_links: Vec<(u64, u64, f32, bool)>,
     graph_selected: Option<u64>,
     link_from: Option<u64>,
+    sem_state: semantic::SemState,
+    sem_model: Option<semantic::SharedModel>,
+    sem_rx: Option<std::sync::mpsc::Receiver<semantic::SemMsg>>,
+    embeddings_shared: std::sync::Arc<std::sync::Mutex<semantic::Embeddings>>,
 }
 
 pub fn beep(ok: bool) {
@@ -798,6 +807,10 @@ impl App {
             merged_links: Vec::new(),
             graph_selected: None,
             link_from: None,
+            sem_state: semantic::SemState::Off,
+            sem_model: None,
+            sem_rx: None,
+            embeddings_shared: std::sync::Arc::new(std::sync::Mutex::new(semantic::load_embeddings())),
             recording: false,
             rec_level: 0.0,
             cfg,
@@ -809,6 +822,9 @@ impl App {
             stop_flag: Arc::new(AtomicBool::new(false)),
             paste_log: String::new(),
         };
+        if app.cfg.semantic_links {
+            app.start_semantic(&cc.egui_ctx);
+        }
         app.restart_pipeline();
         app
     }
@@ -1241,6 +1257,17 @@ impl App {
         }
     }
 
+    /// Запуск фоновой загрузки семантической модели (скачивает ~118 МБ при первом включении).
+    fn start_semantic(&mut self, ctx: &egui::Context) {
+        if self.sem_rx.is_some() || self.sem_model.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.sem_rx = Some(rx);
+        self.sem_state = semantic::SemState::Loading;
+        semantic::spawn_model_loader(tx, ctx.clone());
+    }
+
     /// Возврат в журнал: все прочие экраны закрываются.
     fn show_journal(&mut self) {
         self.view_graph = false;
@@ -1409,15 +1436,53 @@ impl eframe::App for App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        // ответ загрузчика семантической модели
+        if let Some(rx) = &self.sem_rx {
+            if let Ok(msg) = rx.try_recv() {
+                match msg {
+                    semantic::SemMsg::Ready(model) => {
+                        self.sem_model = Some(model);
+                        self.sem_state = semantic::SemState::Ready;
+                        self.links_dirty = true; // пересчитать связи уже с семантикой
+                        self.sem_rx = None;
+                    }
+                    semantic::SemMsg::Failed(e) => {
+                        self.sem_state = semantic::SemState::Failed(e);
+                        self.sem_rx = None;
+                    }
+                }
+            }
+        }
+
         if self.links_dirty && self.link_rx.is_none() {
             self.links_dirty = false;
             let snap: Vec<_> = self.entries.iter().map(|e| (e.id, e.text.clone())).collect();
             let (tx, rx) = channel();
             self.link_rx = Some(rx);
             let threshold = self.cfg.link_threshold;
+            let sem_model = self.sem_model.clone();
+            let emb = self.embeddings_shared.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(linker::compute_links(&snap, threshold, 6));
+                let mut links = linker::compute_links(&snap, threshold, 6);
+                // семантический уровень: добавляет связи синонимов/перефразов поверх лексики
+                if let Some(model) = sem_model {
+                    let mut cache = emb.lock().unwrap();
+                    if semantic::update_embeddings(&model, &snap, &mut cache) {
+                        semantic::save_embeddings(&cache);
+                    }
+                    for (a, b, score) in semantic::semantic_links(&cache, semantic::SEM_THRESHOLD, 6) {
+                        match links.iter_mut().find(|(x, y, _)| (*x, *y) == (a, b)) {
+                            Some(existing) => {
+                                if score > existing.2 {
+                                    existing.2 = score;
+                                }
+                            }
+                            None => links.push((a, b, score)),
+                        }
+                    }
+                }
+                let _ = tx.send(links);
                 ctx.request_repaint();
             });
         }
@@ -2024,6 +2089,42 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(
                                 "Насколько похожими должны быть записи, чтобы связаться автоматически.\n\
                                 Ручные связи этой настройкой не затрагиваются и не удаляются никогда."
+                            ).small().weak());
+                            ui.add_space(8.0);
+                            ui.separator();
+                            // семантическая модель: опциональная докачка для связи синонимов
+                            let sem_before = self.cfg.semantic_links;
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut self.cfg.semantic_links, "Семантические связи")
+                                    .changed()
+                                {
+                                    save_config(&self.cfg);
+                                }
+                                match &self.sem_state {
+                                    semantic::SemState::Loading => {
+                                        ui.spinner();
+                                        ui.label(egui::RichText::new("модель загружается (~118 МБ при первом включении)…").small().weak());
+                                    }
+                                    semantic::SemState::Ready => {
+                                        ui.label(egui::RichText::new("модель готова").small());
+                                    }
+                                    semantic::SemState::Failed(e) => {
+                                        ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
+                                    }
+                                    semantic::SemState::Off => {
+                                        if self.cfg.semantic_links {
+                                            ui.label(egui::RichText::new("включится при следующем запуске").small().weak());
+                                        }
+                                    }
+                                }
+                            });
+                            if self.cfg.semantic_links && !sem_before {
+                                self.start_semantic(ctx);
+                            }
+                            ui.label(egui::RichText::new(
+                                "Нейросетевая модель эмбеддингов связывает записи по смыслу,\n\
+                                даже если слова разные (синонимы, перефразирование). Скачивается один раз."
                             ).small().weak());
                         });
 
