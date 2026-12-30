@@ -147,6 +147,7 @@ fn en(s: &'static str) -> Option<&'static str> {
         "сегодня" => "today",
         "вчера" => "yesterday",
         "все даты" => "all dates",
+        "первый клик — день, второй — конец диапазона" => "first click: day, second: range end",
         "Загружаю…" => "Loading…",
         "обновить" => "refresh",
         "по умолчанию" => "default",

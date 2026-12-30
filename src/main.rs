@@ -309,6 +309,36 @@ fn norm_tag(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+/// Голосовая команда в начале диктовки: «метка футбол <текст>» — первые два слова
+/// не входят в текст записи, а второе становится её меткой (новой или существующей).
+/// Срабатывает только если «метка» — самое первое слово; в середине фразы — обычный текст.
+fn extract_voice_tag(text: &str) -> (Option<String>, String) {
+    let t = text.trim_start();
+    // вычленяем первые два слова с их байтовыми позициями, остаток — как есть
+    let mut pos = 0usize;
+    let mut words: Vec<&str> = Vec::new();
+    for _ in 0..2 {
+        pos += t[pos..].chars().take_while(|c| c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+        let start = pos;
+        pos += t[pos..].chars().take_while(|c| !c.is_whitespace()).map(char::len_utf8).sum::<usize>();
+        if pos == start {
+            return (None, text.to_string());
+        }
+        words.push(&t[start..pos]);
+    }
+    let clean = |w: &str| norm_tag(w.trim_matches(|c: char| !c.is_alphanumeric()));
+    if clean(words[0]) != "метка" {
+        return (None, text.to_string());
+    }
+    let tag = clean(words[1]);
+    let rest = t[pos..].trim();
+    // команда без текста записи или без слова-метки — не команда вовсе
+    if tag.is_empty() || rest.is_empty() {
+        return (None, text.to_string());
+    }
+    (Some(tag), rest.to_string())
+}
+
 /// Цвет метки: детерминированный оттенок из хэша строки, читаемый на обеих темах.
 /// Предложенные цвета меток — оттенки, читаемые текстом на обеих темах.
 const TAG_PALETTE_HUES: [f32; 8] = [0.58, 0.33, 0.13, 0.0, 0.72, 0.87, 0.47, 0.07];
@@ -565,6 +595,24 @@ fn truncate_lines(ui: &egui::Ui, text: &str, size: f32, width: f32, max_lines: u
     }
     let cut: String = text.chars().take(lo).collect();
     format!("{}…", cut.trim_end())
+}
+
+/// Название месяца в именительном падеже для шапки календаря.
+fn month_name(m: u32) -> &'static str {
+    let ru = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+    let en = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    match i18n::lang() {
+        i18n::Lang::Ru => ru[m as usize],
+        i18n::Lang::En => en[m as usize],
+    }
+}
+
+/// Короткие подписи дней недели, начиная с понедельника.
+fn weekdays_short() -> [&'static str; 7] {
+    match i18n::lang() {
+        i18n::Lang::Ru => ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"],
+        i18n::Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+    }
 }
 
 /// Дата записи коротко для карточек и превью.
@@ -984,7 +1032,10 @@ struct App {
     capture: Option<HkCapture>,
     capture_armed: bool,
     /// фильтр журнала по дате (локальный день)
-    date_filter: Option<chrono::NaiveDate>,
+    /// фильтр журнала по датам: (с, по) включительно; один день — когда равны
+    date_filter: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+    /// открытый в календаре месяц (первое число)
+    cal_month: Option<chrono::NaiveDate>,
     /// мастер подключения бота: номер шага 0..=4, None — закрыт
     bot_wizard: Option<usize>,
     /// текстуры скриншотов мастера (ленивая загрузка)
@@ -1422,6 +1473,7 @@ impl App {
             capture: None,
             capture_armed: false,
             date_filter: None,
+            cal_month: None,
             bot_wizard: None,
             bot_wizard_tex: Vec::new(),
             settings_page: SettingsPage::General,
@@ -3683,6 +3735,11 @@ impl eframe::App for App {
                     hwnd,
                 } => {
                     log_line(&format!("transcribed {duration}s"));
+                    // голосовая команда «метка <слово>» в начале — назначает метку записи
+                    let (voice_tag, text) = match extract_voice_tag(&text) {
+                        (Some(tag), clean) => (Some(tag), clean),
+                        (None, _) => (None, text),
+                    };
                     if self.cfg.autopaste {
                         match paste::paste_text_at(&text, hwnd) {
                             Ok(_) => {
@@ -3706,7 +3763,7 @@ impl eframe::App for App {
                             text,
                             from,
                             duration,
-                            tags: vec![],
+                            tags: voice_tag.into_iter().collect(),
                             fav: false,
                             editing: false,
                         },
@@ -4846,8 +4903,14 @@ impl eframe::App for App {
                         };
                         let sel_text = match self.date_filter {
                             None => i18n::t("все даты").to_string(),
-                            Some(d) => day_label(d),
+                            Some((f, t)) if f == t => day_label(f),
+                            Some((f, t)) => format!(
+                                "{} – {}",
+                                f.format("%d.%m"),
+                                t.format("%d.%m")
+                            ),
                         };
+                        // дни, в которые есть записи — помечаем жирным в календаре
                         let mut dates: Vec<(chrono::NaiveDate, usize)> = Vec::new();
                         for e in &self.entries {
                             if let Some(d) = chrono::DateTime::from_timestamp(e.ts, 0)
@@ -4860,32 +4923,124 @@ impl eframe::App for App {
                                 }
                             }
                         }
-                        let mut picked: Option<Option<chrono::NaiveDate>> = None;
-                        egui::ComboBox::from_id_salt("date_filter")
-                            .selected_text(sel_text)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(self.date_filter.is_none(), i18n::t("все даты"))
-                                    .clicked()
-                                {
-                                    picked = Some(None);
-                                }
-                                if !dates.is_empty() {
-                                    ui.separator();
-                                    for (d, n) in &dates {
-                                        let row = format!("{} · {}", day_label(*d), n);
-                                        if ui
-                                            .selectable_label(self.date_filter == Some(*d), row)
-                                            .clicked()
-                                        {
-                                            picked = Some(Some(*d));
+                        let mut picked_day: Option<chrono::NaiveDate> = None;
+                        let mut clear_dates = false;
+                        let mut month = self.cal_month.unwrap_or_else(|| {
+                            self.date_filter
+                                .map(|(f, _)| f)
+                                .unwrap_or_else(|| chrono::Local::now().date_naive())
+                        });
+                        use chrono::Datelike;
+                        month = month.with_day(1).unwrap_or(month);
+
+                        let cal_btn = ui.add(egui::Button::new(sel_text).min_size(egui::vec2(150.0, 22.0)));
+                        let cal_id = ui.id().with("date_cal_popup");
+                        if cal_btn.clicked() {
+                            ui.memory_mut(|mem| mem.toggle_popup(cal_id));
+                        }
+                        egui::popup::popup_below_widget(
+                            ui,
+                            cal_id,
+                            &cal_btn,
+                            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_width(238.0);
+                                // навигация по месяцам
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("‹").clicked() {
+                                        month = month.checked_sub_months(chrono::Months::new(1)).unwrap_or(month);
+                                    }
+                                    let cap = format!("{} {}", month_name(month.month()), month.year());
+                                    ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                                        ui.label(egui::RichText::new(cap).strong());
+                                    });
+                                    if ui.small_button("›").clicked() {
+                                        month = month.checked_add_months(chrono::Months::new(1)).unwrap_or(month);
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                // дни недели
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for wd in weekdays_short() {
+                                        ui.add_sized([32.0, 16.0], egui::Label::new(egui::RichText::new(wd).size(11.0).weak()));
+                                    }
+                                });
+                                // сетка дней
+                                let first_wd = month.weekday().num_days_from_monday();
+                                let next = month.checked_add_months(chrono::Months::new(1)).unwrap_or(month);
+                                let dim = (next - month).num_days() as u32;
+                                let total = first_wd + dim;
+                                let rows = (total + 6) / 7;
+                                let today = chrono::Local::now().date_naive();
+                                for row in 0..rows {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for col in 0..7 {
+                                            let idx = row * 7 + col;
+                                            if idx < first_wd || idx >= first_wd + dim {
+                                                ui.add_sized([32.0, 24.0], egui::Label::new(""));
+                                                continue;
+                                            }
+                                            let day = month + chrono::Duration::days((idx - first_wd) as i64);
+                                            let in_range = self.date_filter
+                                                .map(|(f, t)| day >= f && day <= t)
+                                                .unwrap_or(false);
+                                            let has_entries = dates.iter().any(|(d, _)| *d == day);
+                                            let mut txt = egui::RichText::new(format!("{}", day.day())).size(12.5);
+                                            if has_entries {
+                                                txt = txt.strong();
+                                            } else {
+                                                txt = txt.weak();
+                                            }
+                                            if day == today {
+                                                txt = txt.color(ui.visuals().hyperlink_color);
+                                            }
+                                            let cell = ui.add_sized(
+                                                [32.0, 24.0],
+                                                egui::SelectableLabel::new(in_range, txt),
+                                            );
+                                            if cell.clicked() {
+                                                picked_day = Some(day);
+                                            }
                                         }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(i18n::t("все даты")).clicked() {
+                                        clear_dates = true;
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(i18n::t("первый клик — день, второй — конец диапазона"))
+                                        .size(10.5)
+                                        .weak(),
+                                );
+                            },
+                        );
+                        if clear_dates {
+                            self.date_filter = None;
+                            ui.memory_mut(|mem| mem.close_popup());
+                        }
+                        if let Some(day) = picked_day {
+                            // первый клик — одиночный день; второй клик при одиночном дне расширяет до диапазона
+                            self.date_filter = match self.date_filter {
+                                Some((f, t)) if f == t => {
+                                    if day == f {
+                                        Some((f, f))
+                                    } else if day > f {
+                                        Some((f, day))
+                                    } else {
+                                        Some((day, f))
                                     }
                                 }
-                            });
-                        if let Some(p) = picked {
-                            self.date_filter = p;
+                                _ => Some((day, day)),
+                            };
+                            self.cal_month = Some(day.with_day(1).unwrap_or(day));
+                        }
+                        if Some(month) != self.cal_month {
+                            self.cal_month = Some(month);
                         }
                     });
                 });
@@ -5010,8 +5165,9 @@ impl eframe::App for App {
                             let dt_local = chrono::DateTime::from_timestamp(e.ts, 0)
                                 .map(|t| t.with_timezone(&chrono::Local));
                             let day = dt_local.map(|d| d.date_naive());
-                            if let Some(df) = date_f {
-                                if day != Some(df) {
+                            if let Some((df, dt)) = date_f {
+                                let in_range = day.map(|d| d >= df && d <= dt).unwrap_or(false);
+                                if !in_range {
                                     continue;
                                 }
                             }
@@ -5220,7 +5376,12 @@ impl eframe::App for App {
                                     });
                                     if let Some(pos) = click_pos {
                                         let in_row = rows_y.iter().any(|&(t, b)| pos.y >= t && pos.y <= b);
-                                        if card_rect.contains(pos) && !in_row {
+                                        // клик, попавший во всплывающий слой (календарь, меню),
+                                        // не должен пробивать сквозь него до карточки под ним
+                                        let covered = ui.ctx().layer_id_at(pos)
+                                            .map(|top| top != ui.layer_id())
+                                            .unwrap_or(false);
+                                        if card_rect.contains(pos) && !in_row && !covered {
                                             read_open = Some(e.id);
                                         }
                                     }
