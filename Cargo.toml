@@ -1,6 +1,6 @@
 [package]
 name = "resh-voice"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 description = "Resh Voice — local voice typing for Windows: Telegram voice + mic dictation, tinyasr, autopaste"
 license = "Apache-2.0"

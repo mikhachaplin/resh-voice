@@ -27,6 +27,9 @@ Cloud speech services (Google, Yandex) send your voice to third parties and char
 ### Journal
 
 - Search, edit, delete, copy entries.
+- **Tags and voice commands**: entries can be tagged and filtered by tag. Dictate starting with the word «метка» (Russian for "tag") — e.g. «метка футбол купил билеты на матч»: the first two words are a command, they never end up in the entry text, and the entry is automatically tagged «футбол» — existing or newly created. Works only when «метка» is the very first word; the same word in the middle of a phrase is just text.
+- **Calendar date filter**: pick a single day or a from–to range right in the journal toolbar — first click selects a day, second click extends it to a range; days that have entries are shown in bold.
+- **Compact cards**: entries always collapse to three lines with an ellipsis; clicking a card (or the Read button) opens a full-screen reading view with copy/edit/delete and selectable text.
 - **JSON export/import** — migration between machines with content-based deduplication.
 - **Automatic links between entries** — a pure-Rust lexical engine (character trigrams + token overlap): catches Russian/Ukrainian morphology with zero neural networks, zero weight, instant results. Linking threshold is adjustable.
 - **Optional semantic model** — downloadable neural embeddings (~250 MB, fp16 multilingual MiniLM + ONNX Runtime) that also link synonyms and rephrasing; enabled in settings.
@@ -136,6 +139,9 @@ Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-jou
 ### Журнал
 
 - Поиск по расшифровкам, редактирование, удаление, копирование.
+- **Метки и голосовые команды**: записям можно назначать метки и фильтровать по ним. Продиктуйте, начиная со слова «метка» — например, «метка футбол купил билеты на матч»: первые два слова — команда, в текст записи они не попадают, а запись автоматически получает метку «футбол» — существующую или новую. Работает, только если «метка» — самое первое слово; в середине фразы это обычный текст.
+- **Календарный фильтр по датам**: выбор конкретного дня или диапазона «с … по …» прямо в панели журнала — первый клик выбирает день, второй расширяет до диапазона; дни, в которые есть записи, выделены жирным.
+- **Компактные карточки**: записи всегда сворачиваются до трёх строк с многоточием; клик по карточке (или кнопка «Читать») открывает полноэкранное чтение с копированием, правкой и удалением, текст можно выделять.
 - **Экспорт/импорт** в JSON — перенос между компьютерами с дедупликацией по содержимому.
 - **Автоматические связи между записями** — лексический движок на чистом Rust (символьные триграммы + токенное пересечение): ловит русскую/украинскую морфологию («молоко/молока/молоком») без нейросетей, весит ноль и работает мгновенно. Порог связывания настраивается ползунком.
 - **Опциональная семантическая модель** — докачиваемые нейросетевые эмбеддинги (~250 МБ: fp16 multilingual MiniLM + ONNX Runtime), связывающие ещё и синонимы и перефразирования; включается галочкой в настройках, работает полностью локально.
