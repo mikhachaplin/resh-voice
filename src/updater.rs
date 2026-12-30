@@ -163,8 +163,11 @@ pub fn install_and_restart() -> Result<(), String> {
         exe = exe.display(),
     );
     std::fs::write(&bat, script).map_err(|e| e.to_string())?;
+    // CREATE_NO_WINDOW — батник ждёт и подменяет exe незаметно, без мелькания консоли
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("cmd")
-        .args(["/c", "start", "", "/min", &bat.display().to_string()])
+        .args(["/c", &bat.display().to_string()])
+        .creation_flags(0x08000000)
         .spawn()
         .map_err(|e| e.to_string())?;
     std::process::exit(0);

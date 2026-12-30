@@ -32,6 +32,27 @@ fn with_utm(url: &str, campaign: &str) -> String {
     )
 }
 
+/// Открыть ссылку браузером по умолчанию через ShellExecute —
+/// в отличие от `cmd /c start`, не мелькает консольное окно.
+fn open_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let open: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let r = ShellExecuteW(
+            std::ptr::null_mut(),
+            open.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        );
+        if r as isize <= 32 {
+            log_line(&format!("open_url failed ({})", r as isize));
+        }
+    }
+}
+
 // id записи под курсором в этом кадре (0 — нет). Копирование по Ctrl+C.
 thread_local! {
     static HOVER_ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1920,9 +1941,7 @@ impl App {
                                     .add(appearance::primary(i18n::t("Открыть @BotFather")))
                                     .clicked()
                                 {
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", "https://t.me/botfather"])
-                                        .spawn();
+                                    open_url("https://t.me/botfather");
                                 }
                             }
                             1 => {
@@ -3859,9 +3878,7 @@ impl eframe::App for App {
                                         ui.label(&item.text);
                                     }
                                     if !item.url.is_empty() && ui.link(i18n::t("Читать на сайте")).clicked() {
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/c", "start", "", &with_utm(&item.url, "news")])
-                                            .spawn();
+                                        open_url(&with_utm(&item.url, "news"));
                                     }
                                 });
                                 ui.add_space(4.0);
@@ -3946,14 +3963,10 @@ impl eframe::App for App {
                                     ui.horizontal(|ui| {
                                         ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                                         if ui.add(appearance::primary(i18n::t("☕ Угостить кофе — Boosty"))).clicked() {
-                                            let _ = std::process::Command::new("cmd")
-                                                .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
-                                                .spawn();
+                                            open_url("https://boosty.to/mikhachaplin");
                                         }
                                         if ui.button(i18n::t("Сайт — resh-team.ru")).clicked() {
-                                            let _ = std::process::Command::new("cmd")
-                                                .args(["/c", "start", "", &with_utm("https://resh-team.ru", "about")])
-                                                .spawn();
+                                            open_url(&with_utm("https://resh-team.ru", "about"));
                                         }
                                     });
                                 });

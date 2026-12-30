@@ -4,7 +4,7 @@
 ; поэтому ставим в локальный профиль без прав администратора.
 
 !define APPNAME "Resh Voice"
-!define VERSION "0.9.2"
+!define VERSION "0.9.3"
 !define PUBLISHER "Resh Team"
 !define URL "https://resh-team.ru"
 
