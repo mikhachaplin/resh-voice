@@ -1,6 +1,6 @@
 [package]
 name = "resh-voice"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Resh Voice — local voice typing for Windows: Telegram voice + mic dictation, tinyasr, autopaste"
 license = "GPL-3.0-or-later"
@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 tinyasr = { path = "../vendor/tinyasr" }
 eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -2168,6 +2168,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3720,7 +3722,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "resh-voice"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -3729,6 +3731,7 @@ dependencies = [
  "eframe",
  "enigo",
  "fastembed",
+ "image",
  "native-tls",
  "opus-pure",
  "ort",

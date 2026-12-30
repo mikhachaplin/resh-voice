@@ -822,6 +822,10 @@ struct App {
     capture_armed: bool,
     /// фильтр журнала по дате (локальный день)
     date_filter: Option<chrono::NaiveDate>,
+    /// мастер подключения бота: номер шага 0..=4, None — закрыт
+    bot_wizard: Option<usize>,
+    /// текстуры скриншотов мастера (ленивая загрузка)
+    bot_wizard_tex: Vec<egui::TextureHandle>,
     settings_page: SettingsPage,
     mic_list: Vec<String>,
     tg_check: Option<Receiver<Result<String, String>>>,
@@ -1249,6 +1253,8 @@ impl App {
             capture: None,
             capture_armed: false,
             date_filter: None,
+            bot_wizard: None,
+            bot_wizard_tex: Vec::new(),
             settings_page: SettingsPage::General,
             mic_list: mic::input_devices(),
             tg_check: None,
@@ -1688,6 +1694,204 @@ impl App {
         if close || modal.should_close() {
             self.tag_edit = None;
             ctx.request_repaint();
+        }
+    }
+
+    /// Пошаговый мастер подключения Telegram-бота: слева скриншот шага,
+    /// справа объяснение; на последнем шаге — поле для токена.
+    fn bot_wizard_ui(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.bot_wizard else { return };
+        const IMGS: [&[u8]; 5] = [
+            include_bytes!("../assets/botwizard/step1.jpg"),
+            include_bytes!("../assets/botwizard/step2.jpg"),
+            include_bytes!("../assets/botwizard/step3.jpg"),
+            include_bytes!("../assets/botwizard/step4.jpg"),
+            include_bytes!("../assets/botwizard/step5.jpg"),
+        ];
+        if self.bot_wizard_tex.len() < 5 {
+            self.bot_wizard_tex.clear();
+            for (i, bytes) in IMGS.iter().enumerate() {
+                if let Ok(img) = image::load_from_memory(bytes) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                    self.bot_wizard_tex.push(ctx.load_texture(
+                        format!("botwizard{}", i),
+                        ci,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        const TITLES: [&str; 5] = [
+            "Открываем BotFather",
+            "Кнопка Open",
+            "Создаём бота",
+            "Имя и адрес бота",
+            "Токен — ключ к боту",
+        ];
+        let mut open = true;
+        let mut nav: i32 = 0; // -1 назад, +1 вперёд
+        let mut finish = false;
+        egui::Window::new("Подключение Telegram-бота")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // слева — вертикальный скриншот шага
+                    if let Some(tex) = self.bot_wizard_tex.get(step) {
+                        let h = 470.0_f32;
+                        let w = h * tex.size()[0] as f32 / tex.size()[1] as f32;
+                        ui.add(
+                            egui::Image::new((tex.id(), egui::vec2(w, h)))
+                                .corner_radius(8.0),
+                        );
+                    }
+                    ui.add_space(14.0);
+                    // справа — текст шага
+                    ui.vertical(|ui| {
+                        ui.set_width(370.0);
+                        ui.set_min_height(470.0);
+                        ui.label(
+                            egui::RichText::new(format!("Шаг {} из 5", step + 1))
+                                .small()
+                                .weak(),
+                        );
+                        ui.heading(TITLES[step]);
+                        ui.add_space(8.0);
+                        match step {
+                            0 => {
+                                ui.label(
+                                    "В Telegram откройте @BotFather — официальный бот, который создаёт других ботов. Нажмите «Старт» внизу экрана.",
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(appearance::primary("Открыть @BotFather"))
+                                    .clicked()
+                                {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", "https://t.me/botfather"])
+                                        .spawn();
+                                }
+                            }
+                            1 => {
+                                ui.label(
+                                    "Внизу чата с BotFather нажмите синюю кнопку «Open» — откроется мини-приложение для управления ботами.",
+                                );
+                            }
+                            2 => {
+                                ui.label(
+                                    "В мини-приложении нажмите «Create a New Bot» — начнётся создание вашего личного бота.",
+                                );
+                            }
+                            3 => {
+                                ui.label(
+                                    "Придумайте имя бота — любое, например «мой секретарь».",
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    "Адрес бота обязательно должен заканчиваться на «bot» — проще всего дописать «_bot», например: mysecretar_bot",
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    "Если короткий адрес занят, добавьте пару букв или цифр. Затем нажмите «Create Bot».",
+                                );
+                            }
+                            _ => {
+                                ui.label(
+                                    "Бот создан! Нажмите синюю кнопку «Copy» — токен скопируется в буфер обмена.",
+                                );
+                                ui.add_space(6.0);
+                                ui.label("Вставьте токен сюда:");
+                                ui.add_space(4.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.cfg.telegram_token)
+                                        .desired_width(330.0)
+                                        .password(true)
+                                        .hint_text("токен вида 123456:ABC-DEF…"),
+                                );
+                                if resp.changed() {
+                                    save_config(&self.cfg);
+                                }
+                                ui.add_space(8.0);
+                                let token_ok = self.cfg.telegram_token.trim().len() > 20;
+                                if token_ok {
+                                    if ui.add(appearance::primary("Подключить бота")).clicked() {
+                                        finish = true;
+                                    }
+                                } else {
+                                    ui.weak("поле станет активным, когда токен вставлен");
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "После подключения напишите боту любое сообщение — он запомнит вас как владельца и будет слушать только вас.",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                // навигация по шагам — по центру
+                ui.vertical_centered(|ui| {
+                    ui.horizontal(|ui| {
+                        // центрируем вручную: жёсткий отступ — ряд примерно постоянной ширины
+                        ui.add_space(150.0);
+                        if ui
+                            .add_enabled(step > 0, egui::Button::new("← Назад"))
+                            .clicked()
+                        {
+                            nav = -1;
+                        }
+                        ui.add_space(10.0);
+                        for i in 0..5 {
+                            let active = i == step;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 10.0),
+                                egui::Sense::click(),
+                            );
+                            let col = if active {
+                                ui.visuals().hyperlink_color
+                            } else {
+                                ui.visuals().weak_text_color().gamma_multiply(0.5)
+                            };
+                            ui.painter().circle_filled(rect.center(), 4.0, col);
+                            if resp.clicked() {
+                                nav = i as i32 - step as i32;
+                            }
+                        }
+                        ui.add_space(10.0);
+                        if ui
+                            .add_enabled(step < 4, egui::Button::new("Далее →"))
+                            .clicked()
+                        {
+                            nav = 1;
+                        }
+                    });
+                });
+            });
+        if nav != 0 {
+            let next = (step as i32 + nav).clamp(0, 4) as usize;
+            self.bot_wizard = Some(next);
+        }
+        if finish {
+            save_config(&self.cfg);
+            self.restart_pipeline();
+            self.status = "токен сохранён — бот подключается".into();
+            self.bot_wizard = None;
+        }
+        if !open {
+            if self.bot_wizard.is_some() {
+                // закрытие крестиком — просто сохраняем введённый токен
+                save_config(&self.cfg);
+                self.restart_pipeline();
+            }
+            self.bot_wizard = None;
         }
     }
 
@@ -3302,6 +3506,7 @@ impl eframe::App for App {
         // ---------- экран блокировки ----------
         self.capture_dialog(ctx);
         self.update_notify_ui(ctx);
+        self.bot_wizard_ui(ctx);
         if self.locked {
             appearance::access(ctx, 330., |ui| {
                 ui.heading("Журнал заблокирован");
@@ -3853,18 +4058,15 @@ impl eframe::App for App {
                                         он привязан только к вашей программе, данные идут напрямую."
                                     ).small().weak());
                                     ui.add_space(4.0);
-                                    ui.collapsing("Как подключить бота", |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label("1.");
-                                            if ui.link("Откройте @BotFather в Telegram").clicked() {
-                                                let _ = std::process::Command::new("cmd")
-                                                    .args(["/c", "start", "", "https://t.me/botfather"])
-                                                    .spawn();
-                                            }
-                                        });
-                                        ui.label("2.  Отправьте /newbot, придумайте имя — получите токен");
-                                        ui.label("3.  Вставьте токен ниже и напишите боту /start — он запомнит вас\n     как владельца и будет игнорировать всех остальных");
-                                        ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(appearance::primary("Подключить бота — мастер с картинками"))
+                                            .on_hover_text("пошаговая инструкция со скриншотами")
+                                            .clicked()
+                                        {
+                                            self.bot_wizard = Some(0);
+                                        }
+                                        ui.weak("5 шагов, две минуты");
                                     });
                                     ui.horizontal(|ui| {
                                         appearance::field(ui, "Токен бота");
