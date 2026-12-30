@@ -19,6 +19,18 @@ mod tray;
 
 use serde::{Deserialize, Serialize};
 
+/// Добавляет UTM-метки к ссылке на наш сайт — в аналитике видно,
+/// что посетитель пришёл из приложения Resh Voice (и из какого места).
+fn with_utm(url: &str, campaign: &str) -> String {
+    if !url.contains("resh-team.ru") {
+        return url.to_string();
+    }
+    let sep = if url.contains('?') { "&" } else { "?" };
+    format!(
+        "{url}{sep}utm_source=resh-voice&utm_medium=app&utm_campaign={campaign}"
+    )
+}
+
 // id записи под курсором в этом кадре (0 — нет). Копирование по Ctrl+C.
 thread_local! {
     static HOVER_ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3849,7 +3861,7 @@ impl eframe::App for App {
                                     }
                                     if !item.url.is_empty() && ui.link("Читать на сайте").clicked() {
                                         let _ = std::process::Command::new("cmd")
-                                            .args(["/c", "start", "", &item.url])
+                                            .args(["/c", "start", "", &with_utm(&item.url, "news")])
                                             .spawn();
                                     }
                                 });
@@ -3945,7 +3957,7 @@ impl eframe::App for App {
                                         }
                                         if ui.button("Сайт — resh-team.ru").clicked() {
                                             let _ = std::process::Command::new("cmd")
-                                                .args(["/c", "start", "", "https://resh-team.ru"])
+                                                .args(["/c", "start", "", &with_utm("https://resh-team.ru", "about")])
                                                 .spawn();
                                         }
                                     });
