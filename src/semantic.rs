@@ -155,11 +155,11 @@ fn ort_environment(ort_dir: &PathBuf) -> Result<ort::environment::Environment, S
     if let Some(cached) = ENV.get() {
         return cached
             .clone()
-            .ok_or_else(|| "onnxruntime не инициализирован — перезапустите приложение".to_string());
+            .ok_or_else(|| crate::i18n::t("onnxruntime не инициализирован — перезапустите приложение").to_string());
     }
     let result = ort::init_from(ort_dir.join("onnxruntime.dll"))
-        .map_err(|e| format!("загрузка onnxruntime.dll: {e}"))
-        .and_then(|builder| builder.build().map_err(|e| format!("запуск onnxruntime: {e}")));
+        .map_err(|e| crate::i18n::fmt(crate::i18n::t("загрузка onnxruntime.dll: {e}"), &[&e]))
+        .and_then(|builder| builder.build().map_err(|e| crate::i18n::fmt(crate::i18n::t("запуск onnxruntime: {e}"), &[&e])));
     let _ = ENV.set(result.clone().ok());
     result
 }
@@ -200,7 +200,7 @@ fn load_model_blocking(tx: &Sender<SemMsg>) -> Result<TextEmbedding, String> {
     };
     let opts = InitOptionsUserDefined::default().with_environment(environment);
     TextEmbedding::try_new_from_user_defined(user_model, opts)
-        .map_err(|e| format!("запуск модели: {e}"))
+        .map_err(|e| crate::i18n::fmt(crate::i18n::t("запуск модели: {e}"), &[&e]))
 }
 
 /// Косинусная близость векторов.

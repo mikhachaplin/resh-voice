@@ -166,7 +166,7 @@ impl TelegramBot {
             "text": text,
             "reply_markup": {
                 "inline_keyboard": [[{
-                    "text": "📮 В заметки Илону",
+                    "text": crate::i18n::t("📮 В заметки Илону"),
                     "callback_data": format!("note{note_id}")
                 }]]
             }
@@ -230,7 +230,7 @@ pub fn run_worker(
                             if let Some(id) = data.strip_prefix("note").and_then(|s| s.parse::<u64>().ok()) {
                                 let _ = tx.send(BotEvent::Callback { cb_id: cb.id.clone(), note_id: id });
                             } else {
-                                bot.answer_callback(&cb.id, "неизвестная кнопка");
+                                bot.answer_callback(&cb.id, crate::i18n::t("неизвестная кнопка"));
                             }
                         }
                         continue;
@@ -255,7 +255,7 @@ pub fn run_worker(
                                     let _ = tx.send(BotEvent::Voice { bytes, duration: v.duration, ts: msg.date, from, chat_id, user_id });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BotEvent::Error(scrub_token(&token, &format!("скачивание: {e}"))));
+                                    let _ = tx.send(BotEvent::Error(scrub_token(&token, &crate::i18n::fmt(crate::i18n::t("скачивание: {e}"), &[&e]))));
                                 }
                             }
                         } else if let Some(t) = msg.text {
@@ -282,14 +282,14 @@ pub fn check_token(token: &str) -> Result<String, String> {
         .agent
         .get(&bot.api("getMe"))
         .call()
-        .map_err(|e| scrub_token(token, &format!("нет связи с telegram: {e}")))?;
+        .map_err(|e| scrub_token(token, &crate::i18n::fmt(crate::i18n::t("нет связи с telegram: {e}"), &[&e])))?;
     let json: serde_json::Value = resp
         .into_json()
-        .map_err(|e| format!("ответ не json: {e}"))?;
+        .map_err(|e| crate::i18n::fmt(crate::i18n::t("ответ не json: {e}"), &[&e]))?;
     if json["ok"].as_bool() == Some(true) {
         let username = json["result"]["username"].as_str().unwrap_or("?");
         Ok(format!("@{username}"))
     } else {
-        Err("токен неверный — проверьте что скопировали целиком".into())
+        Err(crate::i18n::t("токен неверный — проверьте что скопировали целиком").into())
     }
 }

@@ -47,11 +47,11 @@ pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
 
 pub fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 13 {
-        return Err("файл повреждён".into());
+        return Err(crate::i18n::t("файл повреждён").into());
     }
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
     let nonce = aes_gcm::Nonce::from_slice(&data[..12]);
-    cipher.decrypt(nonce, &data[12..]).map_err(|_| "неверный код или файл повреждён".to_string())
+    cipher.decrypt(nonce, &data[12..]).map_err(|_| crate::i18n::t("неверный код или файл повреждён").to_string())
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -1,10 +1,10 @@
-; Resh Voice — установщик NSIS
+﻿; Resh Voice — установщик NSIS
 ; Собирается: makensis.exe resh-voice.nsi
 ; Программа portable по устройству: все данные лежат в папке установки,
 ; поэтому ставим в локальный профиль без прав администратора.
 
 !define APPNAME "Resh Voice"
-!define VERSION "0.9.1"
+!define VERSION "0.9.2"
 !define PUBLISHER "Resh Team"
 !define URL "https://resh-team.ru"
 
@@ -21,7 +21,7 @@ RequestExecutionLevel user
 !define MUI_ICON "..\icon.ico"
 !define MUI_UNICON "..\icon.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\resh-voice.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Запустить Resh Voice"
+!define MUI_FINISHPAGE_RUN_TEXT "$(RUN_TEXT)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
@@ -35,6 +35,14 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "Russian"
 !insertmacro MUI_LANGUAGE "English"
 
+; двуязычные строки: NSIS сам выберет язык по языку системы
+LangString RUN_TEXT ${LANG_RUSSIAN} "Запустить Resh Voice"
+LangString RUN_TEXT ${LANG_ENGLISH} "Run Resh Voice"
+LangString UNINSTALL_LINK ${LANG_RUSSIAN} "Удалить Resh Voice"
+LangString UNINSTALL_LINK ${LANG_ENGLISH} "Uninstall Resh Voice"
+LangString WIPE_CONFIRM ${LANG_RUSSIAN} "Удалить также журнал, настройки и скачанные модели?$\n$\nДа — папка будет стёрта полностью.$\nНет — программа удалена, но ваши данные останутся в $INSTDIR."
+LangString WIPE_CONFIRM ${LANG_ENGLISH} "Also delete the journal, settings and downloaded models?$\n$\nYes — the folder will be erased completely.$\nNo — the program is removed, but your data stays in $INSTDIR."
+
 Section "Install"
     SetOutPath "$INSTDIR"
     ; завершить работающую копию, если она есть
@@ -47,7 +55,7 @@ Section "Install"
 
     CreateDirectory "$SMPROGRAMS\Resh Voice"
     CreateShortcut "$SMPROGRAMS\Resh Voice\Resh Voice.lnk" "$INSTDIR\resh-voice.exe"
-    CreateShortcut "$SMPROGRAMS\Resh Voice\Удалить Resh Voice.lnk" "$INSTDIR\uninstall.exe"
+    CreateShortcut "$SMPROGRAMS\Resh Voice\$(UNINSTALL_LINK).lnk" "$INSTDIR\uninstall.exe"
     CreateShortcut "$DESKTOP\Resh Voice.lnk" "$INSTDIR\resh-voice.exe"
 
     WriteRegStr HKCU "Software\ReshVoice" "InstallDir" "$INSTDIR"
@@ -70,7 +78,7 @@ Section "Uninstall"
     Delete "$INSTDIR\uninstall.exe"
 
     Delete "$SMPROGRAMS\Resh Voice\Resh Voice.lnk"
-    Delete "$SMPROGRAMS\Resh Voice\Удалить Resh Voice.lnk"
+    Delete "$SMPROGRAMS\Resh Voice\$(UNINSTALL_LINK).lnk"
     RMDir "$SMPROGRAMS\Resh Voice"
     Delete "$DESKTOP\Resh Voice.lnk"
 
@@ -80,7 +88,7 @@ Section "Uninstall"
     ; внимание: данные пользователя (журнал, конфиг, модели) НЕ удаляем —
     ; они лежат в этой же папке и могут быть нужны. Спросим:
     IfSilent keep
-    MessageBox MB_YESNO|MB_ICONQUESTION "Удалить также журнал, настройки и скачанные модели?$\n$\nДа — папка будет стёрта полностью.$\nНет — программа удалена, но ваши данные останутся в $INSTDIR." IDYES wipe IDNO keep
+    MessageBox MB_YESNO|MB_ICONQUESTION "$(WIPE_CONFIRM)" IDYES wipe IDNO keep
     wipe:
         RMDir /r "$INSTDIR"
         Goto done

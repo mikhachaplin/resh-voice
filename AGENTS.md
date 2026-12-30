@@ -15,6 +15,7 @@
 
 1. `version` в Cargo.toml + `!define VERSION` в installer/resh-voice.nsi.
 2. `cargo build --release`.
+2.5. Иконка+версия в exe: после сборки ОБЯЗАТЕЛЬНО `rcedit target/release/resh-voice.exe --set-icon icon.ico` (+ version-strings). rcedit лежит в %TEMP%/windres-bin/rcedit.exe; если Temp почистили — скачать rcedit-x64.exe из github.com/electron/rcedit/releases. windres/rc.exe на машине нет, build.rs-подход не работает.
 3. Установщик: `/tmp/nsisdl/nsis-3.10/makensis.exe installer/resh-voice.nsi` (NSIS portable распакован в /tmp/nsisdl; если Temp почистили — скачать nsis-3.10.zip с sourceforge заново).
 4. На сервер: `scp target/release/resh-voice.exe installer/resh-voice-setup-X.Y.Z.exe root@resh-team.ru:/var/www/resh-team/server/uploads/resh-voice/` + обновить version.json там же (формат: `{"version":"X.Y.Z","url":"...resh-voice.exe","notes":"..."}` — смотреть существующий).
 5. Обновить копию пользователя: `cp target/release/resh-voice.exe /d/AI/Qwen4/resh-voice.exe` и запустить. Модели лежат в `D:\AI\Qwen4\models\tinyasr\`.

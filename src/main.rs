@@ -6,6 +6,7 @@ use eframe::egui;
 
 mod appearance;
 mod graph;
+mod i18n;
 mod audio;
 mod crypto;
 mod hotkey;
@@ -94,6 +95,9 @@ struct Config {
     /// выбранные пользователем цвета меток: метка → индекс палитры
     #[serde(default)]
     tag_colors: std::collections::HashMap<String, u8>,
+    /// язык интерфейса: "auto" (по системе), "ru", "en"
+    #[serde(default)]
+    ui_language: String,
 }
 
 fn default_true() -> bool {
@@ -170,6 +174,7 @@ fn load_config() -> Config {
         semantic_links: false,
         news_seen: Vec::new(),
         tag_colors: Default::default(),
+        ui_language: String::new(),
     }
 }
 
@@ -345,11 +350,11 @@ fn emoji_picker_row(ui: &mut egui::Ui, text: &mut String) {
     let current = leading_emoji(text);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-        ui.label(egui::RichText::new("эмодзи:").small().weak());
+        ui.label(egui::RichText::new(i18n::t("эмодзи:")).small().weak());
         let hl = egui::Stroke::new(1.8, ui.visuals().hyperlink_color);
         let none_btn = egui::Button::new(egui::RichText::new("×")).corner_radius(5);
         let none_btn = if current.is_empty() { none_btn.stroke(hl) } else { none_btn };
-        if ui.add(none_btn).on_hover_text("без эмодзи").clicked() {
+        if ui.add(none_btn).on_hover_text(i18n::t("без эмодзи")).clicked() {
             set_tag_emoji(text, "");
         }
         for em in TAG_EMOJIS {
@@ -488,10 +493,10 @@ impl TagFilter {
     }
     fn label(&self) -> String {
         match self {
-            TagFilter::All => "Все".into(),
-            TagFilter::Inbox => "Входящие".into(),
-            TagFilter::Fav => "★ Избранное".into(),
-            TagFilter::Tagged => "Размеченные".into(),
+            TagFilter::All => i18n::t("Все").into(),
+            TagFilter::Inbox => i18n::t("Входящие").into(),
+            TagFilter::Fav => i18n::t("★ Избранное").into(),
+            TagFilter::Tagged => i18n::t("Размеченные").into(),
             TagFilter::Tag(t) => t.clone(),
         }
     }
@@ -613,9 +618,9 @@ struct ExportEntry {
 
 fn export_journal(entries: &[Entry]) -> Result<PathBuf, String> {
     let path = rfd::FileDialog::new()
-        .set_title("Сохранить журнал")
+        .set_title(i18n::t("Сохранить журнал"))
         .set_file_name("resh-voice-journal.json")
-        .add_filter("Журнал Resh Voice", &["json"])
+        .add_filter(i18n::t("Журнал Resh Voice"), &["json"])
         .save_file()
         .ok_or("отменено")?;
     let rows: Vec<ExportEntry> = entries
@@ -623,20 +628,20 @@ fn export_journal(entries: &[Entry]) -> Result<PathBuf, String> {
         .map(|e| ExportEntry { ts: e.ts, text: e.text.clone(), from: e.from.clone(), duration: e.duration, tags: e.tags.clone(), fav: e.fav })
         .collect();
     let json = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| format!("запись: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| i18n::fmt(i18n::t("запись: {e}"), &[&e]))?;
     Ok(path)
 }
 
 /// Возвращает (добавлено, дублей пропущено).
 fn import_journal(entries: &mut Vec<Entry>, next_id: &mut u64) -> Result<(usize, usize), String> {
     let path = rfd::FileDialog::new()
-        .set_title("Загрузить журнал")
-        .add_filter("Журнал Resh Voice", &["json"])
+        .set_title(i18n::t("Загрузить журнал"))
+        .add_filter(i18n::t("Журнал Resh Voice"), &["json"])
         .pick_file()
         .ok_or("отменено")?;
-    let data = std::fs::read(&path).map_err(|e| format!("чтение: {e}"))?;
+    let data = std::fs::read(&path).map_err(|e| i18n::fmt(i18n::t("чтение: {e}"), &[&e]))?;
     let rows: Vec<ExportEntry> = serde_json::from_slice(&data)
-        .map_err(|e| format!("это не файл журнала Resh Voice: {e}"))?;
+        .map_err(|e| i18n::fmt(i18n::t("это не файл журнала Resh Voice: {e}"), &[&e]))?;
     let mut added = 0usize;
     let mut dupes = 0usize;
     for row in rows {
@@ -688,7 +693,7 @@ fn fetch_news() -> Result<Vec<NewsItem>, String> {
     let resp = agent
         .get(NEWS_URL)
         .call()
-        .map_err(|e| format!("нет связи: {e}"))?;
+        .map_err(|e| i18n::fmt(i18n::t("нет связи: {e}"), &[&e]))?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
     // принимаем оба формата: {"news": [...]} и просто [...]
     let items: Vec<NewsItem> = serde_json::from_str::<serde_json::Value>(&text)
@@ -700,7 +705,7 @@ fn fetch_news() -> Result<Vec<NewsItem>, String> {
                 serde_json::from_value(v).ok()
             }
         })
-        .ok_or("сервер вернул неожиданный формат")?;
+        .ok_or(i18n::t("сервер вернул неожиданный формат"))?;
     Ok(items)
 }
 
@@ -813,11 +818,11 @@ impl AsrEngine {
                 let nop = |_| {};
                 let cb = progress.unwrap_or(&nop);
                 download_gz(&url, &dest, &cb)
-                    .map_err(|e| format!("не скачалась модель {name}: {e}"))?;
+                    .map_err(|e| i18n::fmt(i18n::t("не скачалась модель {name}: {e}"), &[&name, &e]))?;
             }
         }
         if !asr.exists() || !vad.exists() {
-            return Err(format!("нет файлов модели в {}", dir.display()));
+            return Err(i18n::fmt(i18n::t("нет файлов модели в {}"), &[&(dir.display())]));
         }
         let mut models = tinyasr::Models::load_file(&asr, &vad).map_err(|e| e.to_string())?;
         models.set_threads(4);
@@ -1083,18 +1088,16 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
         let asr_dir = AsrEngine::model_dir();
         let need_download = !asr_dir.join("en-ru-uk.tzf").exists();
         let engine = match AsrEngine::load(Some(&|pct| {
-            let _ = tx.send(PipeMsg::Status(format!(
-                "скачиваю модель распознавания… {pct}%"
-            )));
+            let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("скачиваю модель распознавания… {pct}%"), &[&pct])));
         })) {
             Ok(e) => Some(e),
             Err(e) => {
-                let _ = tx.send(PipeMsg::Status(format!("модель не загружена: {e}")));
+                let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("модель не загружена: {e}"), &[&e])));
                 None
             }
         };
         if need_download && engine.is_some() {
-            let _ = tx.send(PipeMsg::Status("модель скачана".into()));
+            let _ = tx.send(PipeMsg::Status(i18n::t("модель скачана").into()));
         }
         let hotwords: Vec<String> = cfg
             .hotwords
@@ -1109,10 +1112,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
         if let Some((mods, vk)) = hk_parsed {
             hotkey::spawn_hotkey_listener(mods, vk, hk_tx.clone(), stop.clone());
         } else {
-            log_line(&format!(
-                "hotkey «{}» не распознан — диктовка с микрофона выключена",
-                cfg.hotkey
-            ));
+            log_line(&i18n::fmt(i18n::t("hotkey «{}» не распознан — диктовка с микрофона выключена"), &[&(cfg.hotkey)]));
         }
         let hold_mode = cfg.hotkey_mode == "hold";
         let mut mic_session: Option<mic::CaptureSession> = None;
@@ -1153,19 +1153,19 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                 if let Some(session) = mic_session.take() {
                     beep(false);
                     let _ = tx.send(PipeMsg::Recording(false));
-                    let _ = tx.send(PipeMsg::Status("расшифровываю…".into()));
+                    let _ = tx.send(PipeMsg::Status(i18n::t("расшифровываю…").into()));
                     let result = session.stop_and_samples().and_then(|pcm| {
                         let dur = (pcm.len() / 16000) as u32;
                         let eng = engine
                             .as_ref()
-                            .ok_or_else(|| "модель не загружена".to_string())?;
+                            .ok_or_else(|| i18n::t("модель не загружена").to_string())?;
                         let hw: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
                         eng.transcribe(&pcm, &cfg.lang, &hw).map(|t| (t, dur))
                     });
                     match result {
                         Ok((text, dur)) => {
                             if text.is_empty() {
-                                let _ = tx.send(PipeMsg::Status("речь не распознана (пусто)".into()));
+                                let _ = tx.send(PipeMsg::Status(i18n::t("речь не распознана (пусто)").into()));
                             } else {
                                 let ts = chrono::Utc::now().timestamp();
                                 let _ = tx.send(PipeMsg::Transcribed {
@@ -1178,7 +1178,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(PipeMsg::Status(format!("микрофон: {e}")));
+                            let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("микрофон: {e}"), &[&e])));
                         }
                     }
                 } else {
@@ -1188,7 +1188,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                             rec_hwnd = foreground_hwnd();
                             beep(true);
                             let _ = tx.send(PipeMsg::Recording(true));
-                            let _ = tx.send(PipeMsg::Status("🎙 идёт запись".into()));
+                            let _ = tx.send(PipeMsg::Status(i18n::t("🎙 идёт запись").into()));
                             // режим «удерживать»: сторожевой поток шлёт стоп при отпускании клавиш
                             if hold_mode {
                                 if let Some((mods, vk)) = hk_parsed {
@@ -1208,7 +1208,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(PipeMsg::Status(format!("микрофон не стартовал: {e}")));
+                            let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("микрофон не стартовал: {e}"), &[&e])));
                             log_line(&format!("mic start: {e}"));
                         }
                     }
@@ -1229,7 +1229,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                     } => {
                         // приватность: бот обслуживает только владельца
                         if owner != 0 && user_id != owner {
-                            log_line(&format!("игнорирую чужое голосовое от {from} (id {user_id})"));
+                            log_line(&i18n::fmt(i18n::t("игнорирую чужое голосовое от {from} (id {user_id})"), &[&from, &user_id]));
                             continue;
                         }
                         if owner == 0 {
@@ -1239,21 +1239,21 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                             if chat_id != 0 {
                                 let _ = sender.send_message(
                                     chat_id,
-                                    "Вы привязаны как владелец. Все остальные пользователи бот игнорирует.",
+                                    i18n::t("Вы привязаны как владелец. Все остальные пользователи бот игнорирует."),
                                 );
                             }
                         }
-                        let _ = tx.send(PipeMsg::Status(format!("расшифровываю {} c…", duration)));
+                        let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("расшифровываю {} c…"), &[&(duration)])));
                         let result = (|| {
                             let pcm = audio::decode_to_16k(&bytes)?;
-                            let eng = engine.as_ref().ok_or("модель не загружена")?;
+                            let eng = engine.as_ref().ok_or(i18n::t("модель не загружена"))?;
                             let hw: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
                             eng.transcribe(&pcm, &cfg.lang, &hw)
                         })();
                         match result {
                             Ok(text) => {
                                 if text.is_empty() {
-                                    let _ = tx.send(PipeMsg::Status("речь не распознана (пусто)".into()));
+                                    let _ = tx.send(PipeMsg::Status(i18n::t("речь не распознана (пусто)").into()));
                                 } else {
                                     // дублируем расшифровку ответом в чат
                                     if chat_id != 0 {
@@ -1271,7 +1271,7 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
                                 }
                             }
                             Err(e) => {
-                                let _ = tx.send(PipeMsg::Status(format!("ошибка распознавания: {e}")));
+                                let _ = tx.send(PipeMsg::Status(i18n::fmt(i18n::t("ошибка распознавания: {e}"), &[&e])));
                             }
                         }
                     }
@@ -1407,7 +1407,7 @@ impl App {
             next_id,
             rx: channel().1,
             ctrl_tx: channel().0,
-            status: "запуск…".into(),
+            status: i18n::t("запуск…").into(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             paste_log: String::new(),
             prev_status: String::new(),
@@ -1450,15 +1450,15 @@ impl App {
         let mut cancel = false;
         let modal = egui::Modal::new("delete_entry".into()).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading("Удалить запись?");
+            ui.heading(i18n::t("Удалить запись?"));
             ui.add(egui::Label::new(entry.text.chars().take(160).collect::<String>()).wrap());
             ui.separator();
-            ui.label("Запись и все её связи исчезнут из журнала. Отменить удаление нельзя.");
+            ui.label(i18n::t("Запись и все её связи исчезнут из журнала. Отменить удаление нельзя."));
             ui.add_space(6.0);
-            centered_row(ui, &["Отмена", "Удалить навсегда"], |ui| {
-                cancel = ui.button("Отмена").clicked();
+            centered_row(ui, &[i18n::t("Отмена"), i18n::t("Удалить навсегда")], |ui| {
+                cancel = ui.button(i18n::t("Отмена")).clicked();
                 delete = ui.add(egui::Button::new(
-                    egui::RichText::new("Удалить навсегда").color(egui::Color32::WHITE)
+                    egui::RichText::new(i18n::t("Удалить навсегда")).color(egui::Color32::WHITE)
                 ).fill(egui::Color32::from_rgb(183, 45, 53))).clicked();
             });
         });
@@ -1478,7 +1478,7 @@ impl App {
             self.links_dirty = true;
             self.graph_dirty = true;
             self.journal_dirty = true;
-            self.paste_log = "запись удалена".into();
+            self.paste_log = i18n::t("запись удалена").into();
         }
         if delete || cancel || modal.should_close() {
             self.confirm_delete = None;
@@ -1507,7 +1507,7 @@ impl App {
         let modal = egui::Modal::new("tag_dialog".into()).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.vertical_centered(|ui| {
-                ui.heading("Метка записи");
+                ui.heading(i18n::t("Метка записи"));
             });
             let snippet: String = {
                 let e = self.entries.iter().find(|e| e.id == id).unwrap();
@@ -1522,7 +1522,7 @@ impl App {
             if let Some(t) = &cur_tag {
                 ui.vertical_centered(|ui| {
                     ui.horizontal(|ui| {
-                        ui.weak("сейчас:");
+                        ui.weak(i18n::t("сейчас:"));
                         ui.add(tag_chip(t.clone(), tag_color(t, &tag_colors), 13.0));
                     });
                 });
@@ -1536,7 +1536,7 @@ impl App {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.tag_input)
                         .desired_width(285.0)
-                        .hint_text("новая или существующая метка…"),
+                        .hint_text(i18n::t("новая или существующая метка…")),
                 );
                 if self.tag_focus_pending {
                     resp.request_focus();
@@ -1558,7 +1558,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(egui::RichText::new("цвет:").small().weak());
+                    ui.label(egui::RichText::new(i18n::t("цвет:")).small().weak());
                     for i in 0..TAG_PALETTE_HUES.len() as u8 {
                         let (rect, sw) = ui.allocate_exact_size(
                             egui::vec2(20.0, 20.0),
@@ -1576,7 +1576,7 @@ impl App {
                             self.tag_color_pick = i;
                             self.tag_focus_pending = true;
                         }
-                        sw.on_hover_text("выбрать этот цвет для создаваемой метки");
+                        sw.on_hover_text(i18n::t("выбрать этот цвет для создаваемой метки"));
                     }
                 });
             });
@@ -1597,7 +1597,7 @@ impl App {
                 }
             }
             if !suggest.is_empty() {
-                ui.weak("назначить существующую:");
+                ui.weak(i18n::t("назначить существующую:"));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6., 4.);
                     for t in suggest {
@@ -1615,23 +1615,23 @@ impl App {
             let primary = if input_tag.is_empty() {
                 None
             } else if all_tags.contains(&input_tag) {
-                Some(format!("Назначить «{input_tag}»"))
+                Some(i18n::fmt(i18n::t("Назначить «{input_tag}»"), &[&input_tag]))
             } else {
-                Some(format!("Создать «{input_tag}»"))
+                Some(i18n::fmt(i18n::t("Создать «{input_tag}»"), &[&input_tag]))
             };
             let mut texts: Vec<&str> = Vec::new();
             if cur_tag.is_some() {
-                texts.push("Убрать метку");
+                texts.push(i18n::t("Убрать метку"));
             }
-            texts.push("Отмена");
+            texts.push(i18n::t("Отмена"));
             if let Some(pr) = &primary {
                 texts.push(pr.as_str());
             }
             centered_row(ui, &texts, |ui| {
-                if cur_tag.is_some() && ui.button("Убрать метку").clicked() {
+                if cur_tag.is_some() && ui.button(i18n::t("Убрать метку")).clicked() {
                     unassign = true;
                 }
-                if ui.button("Отмена").clicked() {
+                if ui.button(i18n::t("Отмена")).clicked() {
                     close = true;
                 }
                 if let Some(pr) = &primary {
@@ -1682,17 +1682,16 @@ impl App {
         let mut no = false;
         let modal = egui::Modal::new("tag_delete".into()).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading(format!("Удалить метку «{tag}»?"));
-            ui.label(format!(
-                "С этой меткой {n} {}. Метка будет снята со всех этих записей —\n\
-                сами записи останутся в журнале. Отменить действие нельзя.",
-                if n == 1 { "запись" } else if n < 5 { "записи" } else { "записей" }
+            ui.heading(i18n::fmt(i18n::t("Удалить метку «{tag}»?"), &[&tag]));
+            ui.label(i18n::fmt(
+                i18n::t("С этой меткой {} {}. Метка будет снята со всех этих записей —\nсами записи останутся в журнале. Отменить действие нельзя."),
+                &[&n, &i18n::entries_word(n)],
             ));
             ui.add_space(6.0);
-            centered_row(ui, &["Отмена", "Удалить метку"], |ui| {
-                no = ui.button("Отмена").clicked();
+            centered_row(ui, &[i18n::t("Отмена"), i18n::t("Удалить метку")], |ui| {
+                no = ui.button(i18n::t("Отмена")).clicked();
                 yes = ui.add(egui::Button::new(
-                    egui::RichText::new("Удалить метку").color(egui::Color32::WHITE)
+                    egui::RichText::new(i18n::t("Удалить метку")).color(egui::Color32::WHITE)
                 ).fill(egui::Color32::from_rgb(183, 45, 53))).clicked();
             });
         });
@@ -1730,10 +1729,10 @@ impl App {
         let mut save = false;
         let modal = egui::Modal::new("tag_edit".into()).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.heading("Изменить метку");
+            ui.heading(i18n::t("Изменить метку"));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("название:");
+                ui.label(i18n::t("название:"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.tag_edit_input).desired_width(230.0),
                 );
@@ -1743,7 +1742,7 @@ impl App {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(egui::RichText::new("цвет:").small().weak());
+                ui.label(egui::RichText::new(i18n::t("цвет:")).small().weak());
                 for i in 0..TAG_PALETTE_HUES.len() as u8 {
                     let (rect, sw) = ui.allocate_exact_size(
                         egui::vec2(20.0, 20.0),
@@ -1766,14 +1765,14 @@ impl App {
             let preview = norm_tag(&self.tag_edit_input);
             if !preview.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.weak("так будет выглядеть:");
+                    ui.weak(i18n::t("так будет выглядеть:"));
                     ui.add(tag_chip(&preview, palette_color(self.tag_edit_color), 13.0));
                 });
             }
             ui.add_space(8.0);
-            centered_row(ui, &["Отмена", "Сохранить"], |ui| {
-                close = ui.button("Отмена").clicked();
-                if ui.add(appearance::primary("Сохранить")).clicked() {
+            centered_row(ui, &[i18n::t("Отмена"), i18n::t("Сохранить")], |ui| {
+                close = ui.button(i18n::t("Отмена")).clicked();
+                if ui.add(appearance::primary(i18n::t("Сохранить"))).clicked() {
                     save = true;
                 }
             });
@@ -1873,17 +1872,17 @@ impl App {
                 }
             }
         }
-        const TITLES: [&str; 5] = [
-            "Открываем BotFather",
-            "Кнопка Open",
-            "Создаём бота",
-            "Имя и адрес бота",
-            "Токен — ключ к боту",
+        let TITLES: [&str; 5] = [
+            i18n::t("Открываем BotFather"),
+            i18n::t("Кнопка Open"),
+            i18n::t("Создаём бота"),
+            i18n::t("Имя и адрес бота"),
+            i18n::t("Токен — ключ к боту"),
         ];
         let mut open = true;
         let mut nav: i32 = 0; // -1 назад, +1 вперёд
         let mut finish = false;
-        egui::Window::new("Подключение Telegram-бота")
+        egui::Window::new(i18n::t("Подключение Telegram-бота"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1905,7 +1904,7 @@ impl App {
                         ui.set_width(370.0);
                         ui.set_min_height(470.0);
                         ui.label(
-                            egui::RichText::new(format!("Шаг {} из 5", step + 1))
+                            egui::RichText::new(i18n::fmt(i18n::t("Шаг {} из 5"), &[&(step + 1)]))
                                 .small()
                                 .weak(),
                         );
@@ -1914,11 +1913,11 @@ impl App {
                         match step {
                             0 => {
                                 ui.label(
-                                    "В Telegram откройте @BotFather — официальный бот, который создаёт других ботов. Нажмите «Старт» внизу экрана.",
+                                    i18n::t("В Telegram откройте @BotFather — официальный бот, который создаёт других ботов. Нажмите «Старт» внизу экрана."),
                                 );
                                 ui.add_space(8.0);
                                 if ui
-                                    .add(appearance::primary("Открыть @BotFather"))
+                                    .add(appearance::primary(i18n::t("Открыть @BotFather")))
                                     .clicked()
                                 {
                                     let _ = std::process::Command::new("cmd")
@@ -1928,39 +1927,39 @@ impl App {
                             }
                             1 => {
                                 ui.label(
-                                    "Внизу чата с BotFather нажмите синюю кнопку «Open» — откроется мини-приложение для управления ботами.",
+                                    i18n::t("Внизу чата с BotFather нажмите синюю кнопку «Open» — откроется мини-приложение для управления ботами."),
                                 );
                             }
                             2 => {
                                 ui.label(
-                                    "В мини-приложении нажмите «Create a New Bot» — начнётся создание вашего личного бота.",
+                                    i18n::t("В мини-приложении нажмите «Create a New Bot» — начнётся создание вашего личного бота."),
                                 );
                             }
                             3 => {
                                 ui.label(
-                                    "Придумайте имя бота — любое, например «мой секретарь».",
+                                    i18n::t("Придумайте имя бота — любое, например «мой секретарь»."),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    "Адрес бота обязательно должен заканчиваться на «bot» — проще всего дописать «_bot», например: mysecretar_bot",
+                                    i18n::t("Адрес бота обязательно должен заканчиваться на «bot» — проще всего дописать «_bot», например: mysecretar_bot"),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    "Если короткий адрес занят, добавьте пару букв или цифр. Затем нажмите «Create Bot».",
+                                    i18n::t("Если короткий адрес занят, добавьте пару букв или цифр. Затем нажмите «Create Bot»."),
                                 );
                             }
                             _ => {
                                 ui.label(
-                                    "Бот создан! Нажмите синюю кнопку «Copy» — токен скопируется в буфер обмена.",
+                                    i18n::t("Бот создан! Нажмите синюю кнопку «Copy» — токен скопируется в буфер обмена."),
                                 );
                                 ui.add_space(6.0);
-                                ui.label("Вставьте токен сюда:");
+                                ui.label(i18n::t("Вставьте токен сюда:"));
                                 ui.add_space(4.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.cfg.telegram_token)
                                         .desired_width(330.0)
                                         .password(true)
-                                        .hint_text("токен вида 123456:ABC-DEF…"),
+                                        .hint_text(i18n::t("токен вида 123456:ABC-DEF…")),
                                 );
                                 if resp.changed() {
                                     save_config(&self.cfg);
@@ -1968,16 +1967,16 @@ impl App {
                                 ui.add_space(8.0);
                                 let token_ok = self.cfg.telegram_token.trim().len() > 20;
                                 if token_ok {
-                                    if ui.add(appearance::primary("Подключить бота")).clicked() {
+                                    if ui.add(appearance::primary(i18n::t("Подключить бота"))).clicked() {
                                         finish = true;
                                     }
                                 } else {
-                                    ui.weak("поле станет активным, когда токен вставлен");
+                                    ui.weak(i18n::t("поле станет активным, когда токен вставлен"));
                                 }
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "После подключения напишите боту любое сообщение — он запомнит вас как владельца и будет слушать только вас.",
+                                        i18n::t("После подключения напишите боту любое сообщение — он запомнит вас как владельца и будет слушать только вас."),
                                     )
                                     .small()
                                     .weak(),
@@ -1993,7 +1992,7 @@ impl App {
                         // центрируем вручную: жёсткий отступ — ряд примерно постоянной ширины
                         ui.add_space(150.0);
                         if ui
-                            .add_enabled(step > 0, egui::Button::new("← Назад"))
+                            .add_enabled(step > 0, egui::Button::new(i18n::t("← Назад")))
                             .clicked()
                         {
                             nav = -1;
@@ -2017,7 +2016,7 @@ impl App {
                         }
                         ui.add_space(10.0);
                         if ui
-                            .add_enabled(step < 4, egui::Button::new("Далее →"))
+                            .add_enabled(step < 4, egui::Button::new(i18n::t("Далее →")))
                             .clicked()
                         {
                             nav = 1;
@@ -2032,7 +2031,7 @@ impl App {
         if finish {
             save_config(&self.cfg);
             self.restart_pipeline();
-            self.status = "токен сохранён — бот подключается".into();
+            self.status = i18n::t("токен сохранён — бот подключается").into();
             self.bot_wizard = None;
         }
         if !open {
@@ -2063,7 +2062,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Обновление Resh Voice")
+        egui::Window::new(i18n::t("Обновление Resh Voice"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -2073,7 +2072,7 @@ impl App {
                 match &self.upd_state {
                     updater::UpdState::Available { version, notes, .. } => {
                         ui.label(
-                            egui::RichText::new(format!("Доступна версия {version}"))
+                            egui::RichText::new(i18n::fmt(i18n::t("Доступна версия {version}"), &[&version]))
                                 .size(17.0)
                                 .strong(),
                         );
@@ -2088,10 +2087,10 @@ impl App {
                                 let total = w * 2.0 + 8.0;
                                 let pad = (ui.available_width() - total).max(0.0) / 2.0;
                                 ui.add_space(pad);
-                                if ui.button("Позже").clicked() {
+                                if ui.button(i18n::t("Позже")).clicked() {
                                     self.upd_notify = false;
                                 }
-                                if ui.add(appearance::primary("Скачать обновление")).clicked() {
+                                if ui.add(appearance::primary(i18n::t("Скачать обновление"))).clicked() {
                                     if let updater::UpdState::Available { url, .. } = &self.upd_state {
                                         let url = url.clone();
                                         self.upd_state = updater::UpdState::Downloading(None);
@@ -2107,14 +2106,14 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             let text = match pct {
-                                Some(p) => format!("Скачивание: {p}%"),
-                                None => "Скачивание…".to_string(),
+                                Some(p) => i18n::fmt(i18n::t("Скачивание: {p}%"), &[&p]),
+                                None => i18n::t("Скачивание…").to_string(),
                             };
                             ui.label(text);
                         });
                     }
                     updater::UpdState::Ready => {
-                        ui.label("Обновление скачано и готово к установке.");
+                        ui.label(i18n::t("Обновление скачано и готово к установке."));
                         ui.add_space(10.0);
                         ui.vertical_centered(|ui| {
                             ui.horizontal(|ui| {
@@ -2122,10 +2121,10 @@ impl App {
                                 let total = w * 2.0 + 8.0;
                                 let pad = (ui.available_width() - total).max(0.0) / 2.0;
                                 ui.add_space(pad);
-                                if ui.button("Позже").clicked() {
+                                if ui.button(i18n::t("Позже")).clicked() {
                                     self.upd_notify = false;
                                 }
-                                if ui.add(appearance::primary("Перезапустить и обновить")).clicked() {
+                                if ui.add(appearance::primary(i18n::t("Перезапустить и обновить"))).clicked() {
                                     if let Err(e) = updater::install_and_restart() {
                                         self.upd_state = updater::UpdState::Failed(e);
                                     }
@@ -2136,11 +2135,11 @@ impl App {
                     updater::UpdState::Failed(e) => {
                         ui.colored_label(
                             egui::Color32::from_rgb(230, 90, 90),
-                            format!("Не удалось скачать: {e}"),
+                            i18n::fmt(i18n::t("Не удалось скачать: {e}"), &[&e]),
                         );
                         ui.add_space(8.0);
                         ui.vertical_centered(|ui| {
-                            if ui.button("Закрыть").clicked() {
+                            if ui.button(i18n::t("Закрыть")).clicked() {
                                 self.upd_notify = false;
                             }
                         });
@@ -2204,7 +2203,7 @@ impl App {
             self.lock_rx = Some(rx);
             self.lock_stop = Some(stop);
         } else {
-            log_line(&format!("lock hotkey «{}» не распознан", want));
+            log_line(&i18n::fmt(i18n::t("lock hotkey «{}» не распознан"), &[&(want)]));
         }
     }
 
@@ -2219,7 +2218,7 @@ impl App {
         // показываем окно с вводом кода — пользователь видит, что журнал заблокирован
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        log_line("журнал заблокирован");
+        log_line(i18n::t("журнал заблокирован"));
     }
 
     /// Модальный захват сочетания клавиш: ждём отпускания всех клавиш,
@@ -2244,8 +2243,8 @@ impl App {
             }
         }
         let title = match target {
-            HkCapture::Mic => "Клавиша диктовки",
-            HkCapture::Lock => "Клавиша блокировки",
+            HkCapture::Mic => i18n::t("Клавиша диктовки"),
+            HkCapture::Lock => i18n::t("Клавиша блокировки"),
         };
         let mut open = true;
         egui::Window::new(title)
@@ -2255,7 +2254,7 @@ impl App {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_width(300.0);
-                ui.label("Нажмите новое сочетание клавиш.");
+                ui.label(i18n::t("Нажмите новое сочетание клавиш."));
                 ui.add_space(6.0);
                 // живой предпросмотр удерживаемых модификаторов
                 let mut parts: Vec<String> = Vec::new();
@@ -2280,14 +2279,14 @@ impl App {
                 if key.is_some() && !(ctrl || shift || alt) {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 90, 90),
-                        "нужен модификатор: Ctrl, Shift или Alt",
+                        i18n::t("нужен модификатор: Ctrl, Shift или Alt"),
                     );
                 } else {
-                    ui.weak("Esc — отмена");
+                    ui.weak(i18n::t("Esc — отмена"));
                 }
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
-                    if ui.button("Отмена").clicked() {
+                    if ui.button(i18n::t("Отмена")).clicked() {
                         self.capture = None;
                     }
                 });
@@ -2315,9 +2314,9 @@ impl App {
                     self.lock_hotkey_active.clear(); // форсируем перезапуск слушателя
                 }
             }
-            self.settings_msg = format!("назначено: {combo}");
+            self.settings_msg = i18n::fmt(i18n::t("назначено: {combo}"), &[&combo]);
             self.capture = None;
-            log_line(&format!("hotkey назначен захватом: {combo}"));
+            log_line(&i18n::fmt(i18n::t("hotkey назначен захватом: {combo}"), &[&combo]));
         }
     }
 
@@ -2379,12 +2378,12 @@ impl App {
                     ui.set_height((screen.height() - 30.0).max(200.0));
                     // шапка: назад / заголовок / закрыть
                     ui.horizontal(|ui| {
-                        if !history.is_empty() && ui.small_button("← назад").clicked() {
+                        if !history.is_empty() && ui.small_button(i18n::t("← назад")).clicked() {
                             pop = true;
                         }
-                        ui.heading("Связи записи");
+                        ui.heading(i18n::t("Связи записи"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").on_hover_text("закрыть панель").clicked() {
+                            if ui.small_button("×").on_hover_text(i18n::t("закрыть панель")).clicked() {
                                 close = true;
                             }
                         });
@@ -2396,7 +2395,7 @@ impl App {
                             // режим просмотра записи — Ctrl+C копирует её текст
                             set_hover_entry(cur);
                             if let Some((ts, text, from, tags, dur)) = info.get(&cur) {
-                                ui.weak(format!("{} · {} · {} с", fmt_entry_date(*ts), from, dur));
+                                ui.weak(i18n::fmt(i18n::t("{} · {} · {} с"), &[&(fmt_entry_date(*ts)), &(from), &(dur)]));
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(text).size(16.)).wrap(),
@@ -2418,7 +2417,7 @@ impl App {
                                 if !rel.is_empty() {
                                     ui.add_space(8.0);
                                     ui.separator();
-                                    ui.weak(format!("Связи · {}", rel.len()));
+                                    ui.weak(i18n::fmt(i18n::t("Связи · {}"), &[&(rel.len())]));
                                     ui.add_space(4.0);
                                     for (id, score) in rel {
                                         push_card(ui, &info, cur, id, score, &mut push);
@@ -2430,7 +2429,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut search)
                                     .desired_width(ui.available_width())
-                                    .hint_text("поиск по связанным записям…"),
+                                    .hint_text(i18n::t("поиск по связанным записям…")),
                             );
                             ui.add_space(6.0);
                             let mut rel = linker::links_of(&links, root);
@@ -2450,9 +2449,9 @@ impl App {
                             }
                             if shown == 0 {
                                 let msg = if q.is_empty() {
-                                    "связей нет".to_string()
+                                    i18n::t("связей нет").to_string()
                                 } else {
-                                    format!("по «{q}» ничего не найдено")
+                                    i18n::fmt(i18n::t("по «{q}» ничего не найдено"), &[&q])
                                 };
                                 ui.weak(msg);
                             }
@@ -2522,20 +2521,20 @@ impl App {
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("← Журнал").clicked() {
+                        if ui.button(i18n::t("← Журнал")).clicked() {
                             self.view_graph = false;
                             self.link_from = None;
                             self.graph_selected = None;
                         }
                         ui.separator();
                         if self.link_from.is_some() {
-                            ui.strong("Выберите вторую запись");
-                            if ui.button("Отмена").clicked() {
+                            ui.strong(i18n::t("Выберите вторую запись"));
+                            if ui.button(i18n::t("Отмена")).clicked() {
                                 self.link_from = None;
                             }
                         } else {
-                            ui.strong("Граф");
-                            ui.weak(format!("{} записей · {} связей", nodes.len(), edges.len()));
+                            ui.strong(i18n::t("Граф"));
+                            ui.weak(i18n::fmt(i18n::t("{} записей · {} связей"), &[&(nodes.len()), &(edges.len())]));
                             let counts = tag_counts(&self.entries);
                             let cur = self.graph_scope.label();
                             let mut picked: Option<TagFilter> = None;
@@ -2543,10 +2542,10 @@ impl App {
                                 .selected_text(cur)
                                 .show_ui(ui, |ui| {
                                     for (f, l) in [
-                                        (TagFilter::All, "Весь граф"),
-                                        (TagFilter::Tagged, "Только размеченные"),
-                                        (TagFilter::Inbox, "Без меток"),
-                                        (TagFilter::Fav, "★ Избранное"),
+                                        (TagFilter::All, i18n::t("Весь граф")),
+                                        (TagFilter::Tagged, i18n::t("Только размеченные")),
+                                        (TagFilter::Inbox, i18n::t("Без меток")),
+                                        (TagFilter::Fav, i18n::t("★ Избранное")),
                                     ] {
                                         if ui.selectable_label(self.graph_scope == f, l).clicked() {
                                             picked = Some(f);
@@ -2578,7 +2577,7 @@ impl App {
                 });
             });
         if nodes.is_empty() {
-            ui.centered_and_justified(|ui| ui.label("Нет записей"));
+            ui.centered_and_justified(|ui| ui.label(i18n::t("Нет записей")));
             return;
         }
 
@@ -2647,7 +2646,7 @@ impl App {
                                 self.graph_zoom = (old * 1.25).min(8.);
                             }
                             self.graph_pan *= self.graph_zoom / old;
-                            if ui.button("Вписать").on_hover_text("Показать весь граф").clicked() {
+                            if ui.button(i18n::t("Вписать")).on_hover_text(i18n::t("Показать весь граф")).clicked() {
                                 self.graph_zoom = 1.;
                                 self.graph_pan = egui::Vec2::ZERO;
                                 self.graph_fit = 0.0;
@@ -2775,11 +2774,11 @@ impl App {
                     ui.ctx().request_repaint();
                 }
                 node_resp.context_menu(|ui| {
-                    if ui.button("Добавить связь…").clicked() {
+                    if ui.button(i18n::t("Добавить связь…")).clicked() {
                         menu_link_search = Some(*id);
                         ui.close_menu();
                     }
-                    if ui.button("Удалить запись").clicked() {
+                    if ui.button(i18n::t("Удалить запись")).clicked() {
                         menu_delete = Some(*id);
                         ui.close_menu();
                     }
@@ -2870,7 +2869,7 @@ impl App {
                                 ui.label(egui::RichText::new(date).strong());
                                 ui.label(snip);
                                 ui.label(
-                                    egui::RichText::new("клик — открыть панель записи")
+                                    egui::RichText::new(i18n::t("клик — открыть панель записи"))
                                         .small()
                                         .weak(),
                                 );
@@ -2926,7 +2925,7 @@ impl App {
                                     manual: self.manual_links.clone(),
                                     hidden: self.hidden_links.clone(),
                                 });
-                                self.paste_log = "связь создана".into();
+                                self.paste_log = i18n::t("связь создана").into();
                             }
                         }
                     }
@@ -2985,7 +2984,7 @@ impl App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("Закрыть").clicked() {
+                                        if ui.small_button(i18n::t("Закрыть")).clicked() {
                                             close_panel = true;
                                         }
                                     },
@@ -3001,12 +3000,12 @@ impl App {
                                     );
                                 });
                             ui.add_space(4.0);
-                            if ui.button("Связать с другой записью").clicked() {
+                            if ui.button(i18n::t("Связать с другой записью")).clicked() {
                                 start_link = true;
                             }
                             ui.add_space(4.0);
                             ui.separator();
-                            ui.label(egui::RichText::new("Связи:").small().weak());
+                            ui.label(egui::RichText::new(i18n::t("Связи:")).small().weak());
                             let mine: Vec<(u64, u64, f32, bool)> = self
                                 .merged_links
                                 .iter()
@@ -3014,7 +3013,7 @@ impl App {
                                 .filter(|&(a, b, _, _)| a == sel || b == sel)
                                 .collect();
                             if mine.is_empty() {
-                                ui.label(egui::RichText::new("нет").small().weak());
+                                ui.label(egui::RichText::new(i18n::t("нет")).small().weak());
                             }
                             egui::ScrollArea::vertical().id_salt(("edges", sel))
                                 .max_height((rect.height() * 0.62 - 260.).max(48.))
@@ -3036,14 +3035,14 @@ impl App {
                                         let w: String = x.text.chars().take(38).collect();
                                         format!("{t} — {w}")
                                     })
-                                    .unwrap_or_else(|| "запись удалена".into());
+                                    .unwrap_or_else(|| i18n::t("запись удалена").into());
                                 ui.horizontal(|ui| {
-                                    let tag = if manual { "Ручная" } else { "Авто" };
+                                    let tag = if manual { i18n::t("Ручная") } else { i18n::t("Авто") };
                                     ui.label(egui::RichText::new(tag).small().weak());
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Убрать").clicked() {
+                                            if ui.small_button(i18n::t("Убрать")).clicked() {
                                                 delete_link = Some((a, b, manual));
                                             }
                                             ui.add(egui::Label::new(egui::RichText::new(&summary).small())
@@ -3056,8 +3055,8 @@ impl App {
                             });
                         });
                     } else {
-                        ui.label("Запись не найдена (вне журнала?).");
-                        if ui.small_button("закрыть").clicked() {
+                        ui.label(i18n::t("Запись не найдена (вне журнала?)."));
+                        if ui.small_button(i18n::t("закрыть")).clicked() {
                             close_panel = true;
                         }
                     }
@@ -3070,7 +3069,7 @@ impl App {
             if let Some(src) = self.link_search_src {
                 let mut close = false;
                 let mut picked: Option<u64> = None;
-                egui::Window::new("Новая связь")
+                egui::Window::new(i18n::t("Новая связь"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -3082,9 +3081,9 @@ impl App {
                             .find(|e| e.id == src)
                             .map(|e| e.text.chars().take(60).collect::<String>())
                             .unwrap_or_default();
-                        ui.label(egui::RichText::new(format!("От: {src_text}…")).small().weak());
+                        ui.label(egui::RichText::new(i18n::fmt(i18n::t("От: {src_text}…"), &[&src_text])).small().weak());
                         let edit = egui::TextEdit::singleline(&mut self.link_search_q)
-                            .hint_text("начните писать текст записи…")
+                            .hint_text(i18n::t("начните писать текст записи…"))
                             .desired_width(f32::INFINITY);
                         let r = ui.add(edit);
                         r.request_focus();
@@ -3104,7 +3103,7 @@ impl App {
                             let snippet: String = e.text.chars().take(80).collect();
                             if ui
                                 .selectable_label(false, snippet)
-                                .on_hover_text("связать с этой записью")
+                                .on_hover_text(i18n::t("связать с этой записью"))
                                 .clicked()
                             {
                                 picked = Some(e.id);
@@ -3112,7 +3111,7 @@ impl App {
                             shown += 1;
                         }
                         if shown == 0 {
-                            ui.weak("ничего не найдено");
+                            ui.weak(i18n::t("ничего не найдено"));
                         }
                     });
                 if let Some(hit) = picked {
@@ -3125,7 +3124,7 @@ impl App {
                         manual: self.manual_links.clone(),
                         hidden: self.hidden_links.clone(),
                     });
-                    self.paste_log = "связь создана".into();
+                    self.paste_log = i18n::t("связь создана").into();
                     close = true;
                 }
                 if close {
@@ -3231,7 +3230,7 @@ impl App {
     fn try_unlock(&mut self) {
         let auth = crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_input);
         if auth != self.cfg.pin_auth {
-            self.pin_error = "неверный код".into();
+            self.pin_error = i18n::t("неверный код").into();
             self.pin_input.clear();
             return;
         }
@@ -3267,7 +3266,7 @@ impl App {
     fn show_recording_overlay(&mut self, ctx: &egui::Context) {
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         let mut builder = egui::ViewportBuilder::default()
-            .with_title("Resh Voice — запись")
+            .with_title(i18n::t("Resh Voice — запись"))
             .with_inner_size([216.0, 48.0])
             .with_resizable(false)
             .with_decorations(false)
@@ -3308,9 +3307,9 @@ impl App {
                                 r,
                                 egui::Color32::from_rgba_unmultiplied(90, 225, 135, alpha),
                             );
-                            ui.label(egui::RichText::new("Запись").size(14.0));
+                            ui.label(egui::RichText::new(i18n::t("Запись")).size(14.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("■ Стоп").clicked() {
+                                if ui.small_button(i18n::t("■ Стоп")).clicked() {
                                     let _ = ctrl.send(());
                                 }
                             });
@@ -3348,7 +3347,7 @@ impl eframe::App for App {
                 TrayCmd::Copy if !self.locked && !self.show_pin_setup => {
                     if let Some(entry) = self.entries.first() {
                         self.paste_log = paste::copy_only(&entry.text)
-                            .map(|_| "Скопировано".to_string())
+                            .map(|_| i18n::t("Скопировано").to_string())
                             .unwrap_or_else(|e| e);
                     }
                 }
@@ -3374,7 +3373,7 @@ impl eframe::App for App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.link_rx = None;
-                    self.status = "Не удалось обновить связи".into();
+                    self.status = i18n::t("Не удалось обновить связи").into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -3505,7 +3504,7 @@ impl eframe::App for App {
         if let Some(rx) = &self.tg_check {
             if let Ok(res) = rx.try_recv() {
                 self.tg_check_msg = match res {
-                    Ok(name) => format!("подключено: {name}"),
+                    Ok(name) => i18n::fmt(i18n::t("подключено: {name}"), &[&name]),
                     Err(e) => e,
                 };
                 self.tg_check = None;
@@ -3525,17 +3524,17 @@ impl eframe::App for App {
                     if self.cfg.autopaste {
                         match paste::paste_text_at(&text, hwnd) {
                             Ok(_) => {
-                                self.paste_log = "вставлено в активное поле".into();
+                                self.paste_log = i18n::t("вставлено в активное поле").into();
                                 log_line("paste: ok");
                             }
                             Err(e) => {
-                                self.paste_log = format!("не вставилось: {e}");
+                                self.paste_log = i18n::fmt(i18n::t("не вставилось: {e}"), &[&e]);
                                 log_line(&format!("paste error: {e}"));
                             }
                         }
                     } else {
                         let _ = paste::copy_only(&text);
-                        self.paste_log = "скопировано в буфер".into();
+                        self.paste_log = i18n::t("скопировано в буфер").into();
                     }
                     self.entries.insert(
                         0,
@@ -3553,7 +3552,7 @@ impl eframe::App for App {
                     self.next_id += 1;
                     self.links_dirty = true;
                     self.journal_dirty = true;
-                    self.status = "готов".into();
+                    self.status = i18n::t("готов").into();
                 }
                 PipeMsg::Recording(on) => {
                     self.recording = on;
@@ -3576,7 +3575,7 @@ impl eframe::App for App {
                 PipeMsg::OwnerBound { user_id, name } => {
                     self.cfg.allowed_user_id = user_id;
                     save_config(&self.cfg);
-                    self.status = format!("владелец привязан: {name} — чужие сообщения игнорируются");
+                    self.status = i18n::fmt(i18n::t("владелец привязан: {name} — чужие сообщения игнорируются"), &[&name]);
                     log_line(&format!("owner bound: {name} id={user_id}"));
                 }
             }
@@ -3589,7 +3588,7 @@ impl eframe::App for App {
             if let Some(hwnd) = self.tray_hwnd.take() {
                 tray::shutdown(hwnd);
             }
-            log_line("выход через трей");
+            log_line(i18n::t("выход через трей"));
             std::process::exit(0);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -3605,7 +3604,7 @@ impl eframe::App for App {
                 if let Some(e) = self.entries.iter().find(|e| e.id == hover_id) {
                     let text = e.text.clone();
                     ctx.copy_text(text);
-                    self.status = "текст записи скопирован".into();
+                    self.status = i18n::t("текст записи скопирован").into();
                 }
             }
         }
@@ -3628,12 +3627,12 @@ impl eframe::App for App {
         // ---------- экран создания PIN (первый запуск) ----------
         if self.show_pin_setup {
             appearance::access(ctx, 420., |ui| {
-                ui.heading("Защитите журнал кодом");
+                ui.heading(i18n::t("Защитите журнал кодом"));
                 ui.add_space(10.0);
-                ui.label("Код шифрует журнал и защищает настройки. Если забудете его, восстановить записи не получится.");
+                ui.label(i18n::t("Код шифрует журнал и защищает настройки. Если забудете его, восстановить записи не получится."));
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    appearance::field(ui, "Новый код");
+                    appearance::field(ui, i18n::t("Новый код"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.pin_new1)
                             .password(true)
@@ -3641,7 +3640,7 @@ impl eframe::App for App {
                     );
                 });
                 ui.horizontal(|ui| {
-                    appearance::field(ui, "Повторите код");
+                    appearance::field(ui, i18n::t("Повторите код"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.pin_new2)
                             .password(true)
@@ -3652,11 +3651,11 @@ impl eframe::App for App {
                     ui.colored_label(egui::Color32::from_rgb(230, 90, 90), &self.pin_error);
                 }
                 ui.add_space(10.0);
-                if ui.add(appearance::primary("Установить код")).clicked() {
+                if ui.add(appearance::primary(i18n::t("Установить код"))).clicked() {
                     if self.pin_new1.len() < 4 {
-                        self.pin_error = "минимум 4 символа".into();
+                        self.pin_error = i18n::t("минимум 4 символа").into();
                     } else if self.pin_new1 != self.pin_new2 {
-                        self.pin_error = "коды не совпадают".into();
+                        self.pin_error = i18n::t("коды не совпадают").into();
                     } else {
                         let salt = crypto::gen_salt();
                         self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
@@ -3668,7 +3667,7 @@ impl eframe::App for App {
                         self.pin_error.clear();
                         self.show_pin_setup = false;
                         self.journal_dirty = true; // перезаписать журнал уже зашифрованным
-                        log_line("pin установлен");
+                        log_line(i18n::t("pin установлен"));
                         if self.cfg.telegram_token.trim().is_empty() {
                             self.bot_wizard = Some(0);
                         }
@@ -3676,13 +3675,13 @@ impl eframe::App for App {
                 }
                 ui.add_space(14.0);
                 if ui
-                    .small_button("пропустить — оставить без защиты")
+                    .small_button(i18n::t("пропустить — оставить без защиты"))
                     .clicked()
                 {
                     self.cfg.pin_declined = true;
                     save_config(&self.cfg);
                     self.show_pin_setup = false;
-                    log_line("pin пропущен пользователем");
+                    log_line(i18n::t("pin пропущен пользователем"));
                     if self.cfg.telegram_token.trim().is_empty() {
                         self.bot_wizard = Some(0);
                     }
@@ -3698,22 +3697,22 @@ impl eframe::App for App {
         self.status_toast(ctx);
         if self.locked {
             appearance::access(ctx, 330., |ui| {
-                ui.heading("Журнал заблокирован");
+                ui.heading(i18n::t("Журнал заблокирован"));
                 ui.add_space(6.0);
-                ui.label("Введите код, чтобы открыть записи и настройки.");
+                ui.label(i18n::t("Введите код, чтобы открыть записи и настройки."));
                 ui.add_space(14.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.pin_input)
                         .password(true)
                         .desired_width(236.0)
-                        .hint_text("Код доступа"),
+                        .hint_text(i18n::t("Код доступа")),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if !self.pin_error.is_empty() {
                     ui.colored_label(egui::Color32::from_rgb(230, 90, 90), &self.pin_error);
                 }
                 ui.add_space(12.0);
-                if ui.add(appearance::primary("Разблокировать")).clicked() || enter {
+                if ui.add(appearance::primary(i18n::t("Разблокировать"))).clicked() || enter {
                     self.try_unlock();
                 }
             });
@@ -3739,18 +3738,18 @@ impl eframe::App for App {
                 let (label, color) = if self.bot_running {
                     ("●  Telegram", ui.visuals().hyperlink_color)
                 } else {
-                    ("Telegram не подключён", ui.visuals().weak_text_color())
+                    (i18n::t("Telegram не подключён"), ui.visuals().weak_text_color())
                 };
                 ui.colored_label(color, label);
                 ui.separator();
                 // единый ряд вкладок: журнал · граф · новости · настройки · о разработчике
                 let journal_active =
                     !self.view_graph && !self.show_news && !self.show_settings && !self.show_about;
-                if ui.selectable_label(journal_active, "Журнал").clicked() {
+                if ui.selectable_label(journal_active, i18n::t("Журнал")).clicked() {
                     self.show_journal();
                 }
                 let unread = self.unread_news();
-                let news_resp = ui.selectable_label(self.show_news, "Новости");
+                let news_resp = ui.selectable_label(self.show_news, i18n::t("Новости"));
                 if unread > 0 {
                     // заметный красный бейдж со счётчиком поверх правого края вкладки
                     let c = news_resp.rect.right_center() + egui::vec2(3.0, -7.0);
@@ -3771,11 +3770,11 @@ impl eframe::App for App {
                     self.refresh_news(ctx);
                     self.mark_news_seen();
                 }
-                if ui.selectable_label(self.show_settings, "Настройки").clicked() {
+                if ui.selectable_label(self.show_settings, i18n::t("Настройки")).clicked() {
                     self.show_journal();
                     self.show_settings = true;
                 }
-                if ui.selectable_label(self.show_about, "О разработчике").clicked() {
+                if ui.selectable_label(self.show_about, i18n::t("О разработчике")).clicked() {
                     self.show_journal();
                     self.show_about = true;
                 }
@@ -3785,7 +3784,7 @@ impl eframe::App for App {
                         .min_size(egui::vec2(26.0, 22.0));
                     if ui
                         .add(lock_btn)
-                        .on_hover_text(format!("заблокировать журнал ({})", self.cfg.lock_hotkey))
+                        .on_hover_text(i18n::fmt(i18n::t("заблокировать журнал ({})"), &[&(self.cfg.lock_hotkey)]))
                         .clicked()
                     {
                         self.locked = true;
@@ -3806,12 +3805,12 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("Новости");
-                        ui.weak("— новости от разработчика");
+                        ui.heading(i18n::t("Новости"));
+                        ui.weak(i18n::t("— новости от разработчика"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let refreshing = self.news_rx.is_some();
                             if ui
-                                .add_enabled(!refreshing, egui::Button::new("Обновить"))
+                                .add_enabled(!refreshing, egui::Button::new(i18n::t("Обновить")))
                                 .clicked()
                             {
                                 let (txn, rxn) = channel();
@@ -3828,15 +3827,15 @@ impl eframe::App for App {
                     if self.news_rx.is_some() && self.news.is_empty() {
                         ui.add_space(30.0);
                         ui.vertical_centered(|ui| {
-                            ui.label("Загружаю…");
+                            ui.label(i18n::t("Загружаю…"));
                         });
                     } else if self.news.is_empty() {
                         ui.add_space(30.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Новостей нет").size(16.0).weak());
+                            ui.label(egui::RichText::new(i18n::t("Новостей нет")).size(16.0).weak());
                             if !self.news_msg.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(format!("не удалось загрузить: {}", self.news_msg))
+                                    egui::RichText::new(i18n::fmt(i18n::t("не удалось загрузить: {}"), &[&(self.news_msg)]))
                                         .small()
                                         .weak(),
                                 );
@@ -3859,7 +3858,7 @@ impl eframe::App for App {
                                     if !item.text.is_empty() {
                                         ui.label(&item.text);
                                     }
-                                    if !item.url.is_empty() && ui.link("Читать на сайте").clicked() {
+                                    if !item.url.is_empty() && ui.link(i18n::t("Читать на сайте")).clicked() {
                                         let _ = std::process::Command::new("cmd")
                                             .args(["/c", "start", "", &with_utm(&item.url, "news")])
                                             .spawn();
@@ -3887,14 +3886,14 @@ impl eframe::App for App {
                             ui.add_space(26.0);
                             appearance::brand(ui);
                             ui.label(
-                                egui::RichText::new(format!("версия {}", env!("CARGO_PKG_VERSION")))
+                                egui::RichText::new(i18n::fmt(i18n::t("версия {}"), &[&(env!("CARGO_PKG_VERSION"))]))
                                     .small()
                                     .weak(),
                             );
                             if let updater::UpdState::Available { version, .. } = &self.upd_state {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new(format!("доступно обновление {version} — в настройках"))
+                                    egui::RichText::new(i18n::fmt(i18n::t("доступно обновление {version} — в настройках"), &[&version]))
                                         .small()
                                         .color(ui.visuals().hyperlink_color),
                                 );
@@ -3905,17 +3904,14 @@ impl eframe::App for App {
                                 ui.set_width(460.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(egui::RichText::new(
-                                        "Локальный голосовой ввод для Windows"
+                                        i18n::t("Локальный голосовой ввод для Windows")
                                     ).size(16.5).strong());
                                     ui.add_space(2.0);
                                 });
                                 ui.horizontal(|ui| {
                                     ui.add_space(10.0);
                                     ui.label(egui::RichText::new(
-                                        "•  диктовка с микрофона в любое поле ввода — по горячей клавише\n\
-                                        •  голосовые из Telegram превращаются в заметки на вашем ПК\n\
-                                        •  журнал с поиском, метками и графом связей между записями\n\
-                                        •  всё работает локально: без облаков, журнал под шифрованием"
+                                        i18n::t("•  диктовка с микрофона в любое поле ввода — по горячей клавише\n•  голосовые из Telegram превращаются в заметки на вашем ПК\n•  журнал с поиском, метками и графом связей между записями\n•  всё работает локально: без облаков, журнал под шифрованием")
                                     ).size(13.5));
                                 });
                             });
@@ -3926,8 +3922,7 @@ impl eframe::App for App {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Программа бесплатна и развивается на энтузиазме.\n\
-                                            Если она экономит ваше время — можете угостить автора кофе."
+                                            i18n::t("Программа бесплатна и развивается на энтузиазме.\nЕсли она экономит ваше время — можете угостить автора кофе.")
                                         )
                                         .small()
                                         .weak(),
@@ -3945,17 +3940,17 @@ impl eframe::App for App {
                                     };
                                     let pad = ui.style().spacing.button_padding.x * 2.0;
                                     let gap = ui.spacing().item_spacing.x;
-                                    let w = measure("☕ Угостить кофе — Boosty") + pad
-                                        + measure("Сайт — resh-team.ru") + pad
+                                    let w = measure(i18n::t("☕ Угостить кофе — Boosty")) + pad
+                                        + measure(i18n::t("Сайт — resh-team.ru")) + pad
                                         + gap;
                                     ui.horizontal(|ui| {
                                         ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                                        if ui.add(appearance::primary("☕ Угостить кофе — Boosty")).clicked() {
+                                        if ui.add(appearance::primary(i18n::t("☕ Угостить кофе — Boosty"))).clicked() {
                                             let _ = std::process::Command::new("cmd")
                                                 .args(["/c", "start", "", "https://boosty.to/mikhachaplin"])
                                                 .spawn();
                                         }
-                                        if ui.button("Сайт — resh-team.ru").clicked() {
+                                        if ui.button(i18n::t("Сайт — resh-team.ru")).clicked() {
                                             let _ = std::process::Command::new("cmd")
                                                 .args(["/c", "start", "", &with_utm("https://resh-team.ru", "about")])
                                                 .spawn();
@@ -3966,9 +3961,7 @@ impl eframe::App for App {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "Распознавание речи — tinyasr, полностью на вашем компьютере.\n\
-                                    Переписка с ботом идёт через серверы Telegram — это транспорт,\n\
-                                    программа сама ничего никуда не отправляет.",
+                                    i18n::t("Распознавание речи — tinyasr, полностью на вашем компьютере.\nПереписка с ботом идёт через серверы Telegram — это транспорт,\nпрограмма сама ничего никуда не отправляет."),
                                 )
                                 .small()
                                 .weak(),
@@ -3990,16 +3983,16 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.heading("Настройки");
-                        ui.weak("Изменения сохраняются автоматически");
+                        ui.heading(i18n::t("Настройки"));
+                        ui.weak(i18n::t("Изменения сохраняются автоматически"));
                     });
                     ui.horizontal_wrapped(|ui| {
                         for (page, label) in [
-                            (SettingsPage::General, "Общие"),
-                            (SettingsPage::Dictation, "Диктовка и язык"),
+                            (SettingsPage::General, i18n::t("Общие")),
+                            (SettingsPage::Dictation, i18n::t("Диктовка и язык")),
                             (SettingsPage::Telegram, "Telegram"),
-                            (SettingsPage::Journal, "Журнал и связи"),
-                            (SettingsPage::Security, "Защита"),
+                            (SettingsPage::Journal, i18n::t("Журнал и связи")),
+                            (SettingsPage::Security, i18n::t("Защита")),
                         ] {
                             ui.selectable_value(&mut self.settings_page, page, label);
                         }
@@ -4010,37 +4003,79 @@ impl eframe::App for App {
                             SettingsPage::General => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Оформление");
+                                    ui.heading(i18n::t("Оформление"));
                                     if self.cfg.theme.picker(ui) {
                                         save_config(&self.cfg);
                                     }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, i18n::t("Язык интерфейса"));
+                                        let cur = match self.cfg.ui_language.as_str() {
+                                            "ru" => "Русский",
+                                            "en" => "English",
+                                            _ => i18n::t("Автоматически"),
+                                        };
+                                        let mut picked: Option<&'static str> = None;
+                                        egui::ComboBox::from_id_salt("ui_lang")
+                                            .selected_text(cur)
+                                            .width(170.0)
+                                            .show_ui(ui, |ui| {
+                                                for (val, label) in [
+                                                    ("auto", i18n::t("Автоматически")),
+                                                    ("ru", "Русский"),
+                                                    ("en", "English"),
+                                                ] {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.cfg.ui_language == val
+                                                                || (val == "auto"
+                                                                    && self.cfg.ui_language.is_empty()),
+                                                            label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(val);
+                                                    }
+                                                }
+                                            });
+                                        if let Some(val) = picked {
+                                            self.cfg.ui_language = if val == "auto" {
+                                                String::new()
+                                            } else {
+                                                val.to_string()
+                                            };
+                                            i18n::apply(&self.cfg.ui_language);
+                                            save_config(&self.cfg);
+                                        }
+                                        ui.weak(i18n::t("язык меню трея применится после перезапуска"));
+                                    });
                                 });
 
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Обновления");
+                                    ui.heading(i18n::t("Обновления"));
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new(format!("текущая версия: {}", env!("CARGO_PKG_VERSION")))
+                                            egui::RichText::new(i18n::fmt(i18n::t("текущая версия: {}"), &[&(env!("CARGO_PKG_VERSION"))]))
                                                 .small()
                                                 .weak(),
                                         );
                                         match &self.upd_state {
                                             updater::UpdState::Unknown | updater::UpdState::UpToDate => {
-                                                if ui.button("Проверить обновления").clicked() {
+                                                if ui.button(i18n::t("Проверить обновления")).clicked() {
                                                     self.check_updates(ctx);
                                                 }
                                                 if self.upd_state == updater::UpdState::UpToDate {
-                                                    ui.label(egui::RichText::new("у вас последняя версия").small());
+                                                    ui.label(egui::RichText::new(i18n::t("у вас последняя версия")).small());
                                                 }
                                             }
                                             updater::UpdState::Checking => {
                                                 ui.spinner();
-                                                ui.label(egui::RichText::new("проверяю…").small().weak());
+                                                ui.label(egui::RichText::new(i18n::t("проверяю…")).small().weak());
                                             }
                                             updater::UpdState::Available { version, .. } => {
                                                 if ui
-                                                    .add(appearance::primary(format!("Скачать обновление {version}")))
+                                                    .add(appearance::primary(i18n::fmt(i18n::t("Скачать обновление {version}"), &[&version])))
                                                     .clicked()
                                                 {
                                                     if let updater::UpdState::Available { url, .. } = &self.upd_state {
@@ -4055,25 +4090,25 @@ impl eframe::App for App {
                                             updater::UpdState::Downloading(pct) => {
                                                 ui.spinner();
                                                 let text = match pct {
-                                                    Some(p) => format!("скачивание: {p}%"),
-                                                    None => "скачивание…".to_string(),
+                                                    Some(p) => i18n::fmt(i18n::t("скачивание: {p}%"), &[&p]),
+                                                    None => i18n::t("скачивание…").to_string(),
                                                 };
                                                 ui.label(egui::RichText::new(text).small().weak());
                                             }
                                             updater::UpdState::Ready => {
                                                 if ui
-                                                    .add(appearance::primary("Перезапустить и обновить"))
+                                                    .add(appearance::primary(i18n::t("Перезапустить и обновить")))
                                                     .clicked()
                                                 {
                                                     if let Err(e) = updater::install_and_restart() {
                                                         self.upd_state = updater::UpdState::Failed(e);
                                                     }
                                                 }
-                                                ui.label(egui::RichText::new("готово к установке").small());
+                                                ui.label(egui::RichText::new(i18n::t("готово к установке")).small());
                                             }
                                             updater::UpdState::Failed(e) => {
-                                                ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
-                                                if ui.button("Ещё раз").clicked() {
+                                                ui.label(egui::RichText::new(i18n::fmt(i18n::t("ошибка: {e}"), &[&e])).small().weak());
+                                                if ui.button(i18n::t("Ещё раз")).clicked() {
                                                     self.check_updates(ctx);
                                                 }
                                             }
@@ -4081,7 +4116,7 @@ impl eframe::App for App {
                                     });
                                     if let updater::UpdState::Available { version, notes, .. } = &self.upd_state {
                                         ui.label(
-                                            egui::RichText::new(format!("доступна версия {version}"))
+                                            egui::RichText::new(i18n::fmt(i18n::t("доступна версия {version}"), &[&version]))
                                                 .small()
                                                 .strong(),
                                         );
@@ -4094,9 +4129,9 @@ impl eframe::App for App {
                             SettingsPage::Dictation => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Распознавание речи");
+                                    ui.heading(i18n::t("Распознавание речи"));
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Язык распознавания");
+                                        appearance::field(ui, i18n::t("Язык распознавания"));
                                         let cur = lang_name(&self.cfg.lang);
                                         let mut picked: Option<String> = None;
                                         egui::ComboBox::from_id_salt("lang_pick")
@@ -4106,7 +4141,7 @@ impl eframe::App for App {
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.lang_search)
                                                         .desired_width(160.0)
-                                                        .hint_text("поиск…"),
+                                                        .hint_text(i18n::t("поиск…")),
                                                 );
                                                 ui.separator();
                                                 let q = self.lang_search.trim().to_lowercase();
@@ -4137,31 +4172,31 @@ impl eframe::App for App {
 
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Диктовка с микрофона");
+                                    ui.heading(i18n::t("Диктовка с микрофона"));
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Автовставка");
+                                        appearance::field(ui, i18n::t("Автовставка"));
                                         if ui
-                                            .checkbox(&mut self.cfg.autopaste, "вставлять текст в активное поле")
+                                            .checkbox(&mut self.cfg.autopaste, i18n::t("вставлять текст в активное поле"))
                                             .changed()
                                         {
                                             save_config(&self.cfg);
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Режим записи");
+                                        appearance::field(ui, i18n::t("Режим записи"));
                                         let mut mode_changed = false;
                                         mode_changed |= ui
                                             .selectable_value(
                                                 &mut self.cfg.hotkey_mode,
                                                 "toggle".to_string(),
-                                                "Нажал — старт, ещё раз — стоп",
+                                                i18n::t("Нажал — старт, ещё раз — стоп"),
                                             )
                                             .changed();
                                         mode_changed |= ui
                                             .selectable_value(
                                                 &mut self.cfg.hotkey_mode,
                                                 "hold".to_string(),
-                                                "Удерживать пока говоришь",
+                                                i18n::t("Удерживать пока говоришь"),
                                             )
                                             .changed();
                                         if mode_changed {
@@ -4170,29 +4205,29 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Горячая клавиша");
+                                        appearance::field(ui, i18n::t("Горячая клавиша"));
                                         ui.label(egui::RichText::new(&self.cfg.hotkey).monospace());
-                                        if ui.button("Изменить").clicked() {
+                                        if ui.button(i18n::t("Изменить")).clicked() {
                                             self.capture = Some(HkCapture::Mic);
                                             self.capture_armed = false;
                                         }
                                         if self.cfg.hotkey == self.cfg.lock_hotkey {
                                             ui.colored_label(
                                                 egui::Color32::from_rgb(230, 90, 90),
-                                                "совпадает с клавишей блокировки",
+                                                i18n::t("совпадает с клавишей блокировки"),
                                             );
                                         } else {
-                                            ui.weak("нажмите «Изменить» и затем само сочетание");
+                                            ui.weak(i18n::t("нажмите «Изменить» и затем само сочетание"));
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Копирование");
-                                        ui.weak("Ctrl+C над карточкой записи — копирует весь её текст в буфер (в журнале, в панели связей и в графе)");
+                                        appearance::field(ui, i18n::t("Копирование"));
+                                        ui.weak(i18n::t("Ctrl+C над карточкой записи — копирует весь её текст в буфер (в журнале, в панели связей и в графе)"));
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Микрофон");
+                                        appearance::field(ui, i18n::t("Микрофон"));
                                         let current = if self.cfg.mic_device.is_empty() {
-                                            "по умолчанию".to_string()
+                                            i18n::t("по умолчанию").to_string()
                                         } else {
                                             self.cfg.mic_device.clone()
                                         };
@@ -4204,7 +4239,7 @@ impl eframe::App for App {
                                                 if ui
                                                     .selectable_label(
                                                         self.cfg.mic_device.is_empty(),
-                                                        "по умолчанию",
+                                                        i18n::t("по умолчанию"),
                                                     )
                                                     .clicked()
                                                 {
@@ -4223,7 +4258,7 @@ impl eframe::App for App {
                                             save_config(&self.cfg);
                                             self.restart_pipeline();
                                         }
-                                        if ui.small_button("обновить").clicked() {
+                                        if ui.small_button(i18n::t("обновить")).clicked() {
                                             self.mic_list = mic::input_devices();
                                         }
                                     });
@@ -4232,25 +4267,23 @@ impl eframe::App for App {
                             SettingsPage::Telegram => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Telegram-бот");
+                                    ui.heading(i18n::t("Telegram-бот"));
                                     ui.label(egui::RichText::new(
-                                        "Telegram необязателен: диктовка с микрофона работает и без него.\n\
-                                        Свой бот нужен, чтобы превращать в текст голосовые сообщения —\n\
-                                        он привязан только к вашей программе, данные идут напрямую."
+                                        i18n::t("Telegram необязателен: диктовка с микрофона работает и без него.\nСвой бот нужен, чтобы превращать в текст голосовые сообщения —\nон привязан только к вашей программе, данные идут напрямую.")
                                     ).small().weak());
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         if ui
-                                            .add(appearance::primary("Подключить бота — мастер с картинками"))
-                                            .on_hover_text("пошаговая инструкция со скриншотами")
+                                            .add(appearance::primary(i18n::t("Подключить бота — мастер с картинками")))
+                                            .on_hover_text(i18n::t("пошаговая инструкция со скриншотами"))
                                             .clicked()
                                         {
                                             self.bot_wizard = Some(0);
                                         }
-                                        ui.weak("5 шагов, две минуты");
+                                        ui.weak(i18n::t("5 шагов, две минуты"));
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Токен бота");
+                                        appearance::field(ui, i18n::t("Токен бота"));
                                         let resp = ui.add(
                                             egui::TextEdit::singleline(&mut self.cfg.telegram_token)
                                                 .desired_width(340.0)
@@ -4265,14 +4298,14 @@ impl eframe::App for App {
                                     });
                                     ui.horizontal(|ui| {
                                         appearance::field(ui, "");
-                                        if ui.button("Проверить подключение").clicked() && self.tg_check.is_none() {
+                                        if ui.button(i18n::t("Проверить подключение")).clicked() && self.tg_check.is_none() {
                                             let token = self.cfg.telegram_token.trim().to_string();
                                             let (tx, rx) = channel();
                                             self.tg_check = Some(rx);
-                                            self.tg_check_msg = "проверяю…".into();
+                                            self.tg_check_msg = i18n::t("проверяю…").into();
                                             std::thread::spawn(move || {
                                                 let res = if token.is_empty() {
-                                                    Err("сначала вставьте токен".to_string())
+                                                    Err(i18n::t("сначала вставьте токен").to_string())
                                                 } else {
                                                     telegram::check_token(&token)
                                                 };
@@ -4284,18 +4317,18 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Владелец");
+                                        appearance::field(ui, i18n::t("Владелец"));
                                         if self.cfg.allowed_user_id != 0 {
-                                            ui.label(format!("привязан, id {}", self.cfg.allowed_user_id));
-                                            if ui.button("Сбросить").clicked() {
+                                            ui.label(i18n::fmt(i18n::t("привязан, id {}"), &[&(self.cfg.allowed_user_id)]));
+                                            if ui.button(i18n::t("Сбросить")).clicked() {
                                                 self.cfg.allowed_user_id = 0;
                                                 save_config(&self.cfg);
                                                 self.restart_pipeline();
-                                                self.status = "владелец сброшен — напишите боту заново".into();
+                                                self.status = i18n::t("владелец сброшен — напишите боту заново").into();
                                             }
                                         } else {
                                             ui.label(egui::RichText::new(
-                                                "не привязан — напишите боту любое сообщение, и он запомнит вас"
+                                                i18n::t("не привязан — напишите боту любое сообщение, и он запомнит вас")
                                             ).small().weak());
                                         }
                                     });
@@ -4304,14 +4337,14 @@ impl eframe::App for App {
                             SettingsPage::Journal => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Граф");
+                                    ui.heading(i18n::t("Граф"));
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Основная метка");
+                                        appearance::field(ui, i18n::t("Основная метка"));
                                         let counts = tag_counts(&self.entries);
                                         let cur = if self.cfg.graph_home.is_empty() {
-                                            "Весь граф".to_string()
+                                            i18n::t("Весь граф").to_string()
                                         } else if self.cfg.graph_home == "fav" {
-                                            "★ Избранное".to_string()
+                                            i18n::t("★ Избранное").to_string()
                                         } else {
                                             self.cfg.graph_home
                                                 .strip_prefix("tag:")
@@ -4326,7 +4359,7 @@ impl eframe::App for App {
                                                 if ui
                                                     .selectable_label(
                                                         self.cfg.graph_home.is_empty(),
-                                                        "Весь граф",
+                                                        i18n::t("Весь граф"),
                                                     )
                                                     .clicked()
                                                 {
@@ -4335,7 +4368,7 @@ impl eframe::App for App {
                                                 if ui
                                                     .selectable_label(
                                                         self.cfg.graph_home == "fav",
-                                                        "★ Избранное",
+                                                        i18n::t("★ Избранное"),
                                                     )
                                                     .clicked()
                                                 {
@@ -4363,23 +4396,23 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.label(egui::RichText::new(
-                                        "Граф будет открываться сразу в этой области — не придётся переключать каждый раз."
+                                        i18n::t("Граф будет открываться сразу в этой области — не придётся переключать каждый раз.")
                                     ).small().weak());
                                 });
 
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Связи между записями");
+                                    ui.heading(i18n::t("Связи между записями"));
                                     ui.horizontal(|ui| {
-                                        appearance::field(ui, "Автосвязывание");
+                                        appearance::field(ui, i18n::t("Автосвязывание"));
                                         let before = self.cfg.link_threshold;
                                         ui.add(
                                             egui::Slider::new(&mut self.cfg.link_threshold, 0.15..=0.60)
                                                 .custom_formatter(|v, _| {
-                                                    if v < 0.25 { "максимум связей".into() }
-                                                    else if v < 0.35 { "сбалансированно".into() }
-                                                    else if v < 0.48 { "строго".into() }
-                                                    else { "минимум связей".into() }
+                                                    if v < 0.25 { i18n::t("максимум связей").into() }
+                                                    else if v < 0.35 { i18n::t("сбалансированно").into() }
+                                                    else if v < 0.48 { i18n::t("строго").into() }
+                                                    else { i18n::t("минимум связей").into() }
                                                 })
 
                                         );
@@ -4389,8 +4422,7 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.label(egui::RichText::new(
-                                        "Насколько похожими должны быть записи, чтобы связаться автоматически.\n\
-                                        Ручные связи этой настройкой не затрагиваются и не удаляются никогда."
+                                        i18n::t("Насколько похожими должны быть записи, чтобы связаться автоматически.\nРучные связи этой настройкой не затрагиваются и не удаляются никогда.")
                                     ).small().weak());
                                     ui.add_space(8.0);
                                     ui.separator();
@@ -4398,7 +4430,7 @@ impl eframe::App for App {
                                     let sem_before = self.cfg.semantic_links;
                                     ui.horizontal(|ui| {
                                         if ui
-                                            .checkbox(&mut self.cfg.semantic_links, "Семантические связи")
+                                            .checkbox(&mut self.cfg.semantic_links, i18n::t("Семантические связи"))
                                             .changed()
                                         {
                                             save_config(&self.cfg);
@@ -4407,20 +4439,20 @@ impl eframe::App for App {
                                             semantic::SemState::Loading(pct) => {
                                                 ui.spinner();
                                                 let text = match pct {
-                                                    Some(p) => format!("скачивание модели: {p}%"),
-                                                    None => "подготовка модели…".to_string(),
+                                                    Some(p) => i18n::fmt(i18n::t("скачивание модели: {p}%"), &[&p]),
+                                                    None => i18n::t("подготовка модели…").to_string(),
                                                 };
                                                 ui.label(egui::RichText::new(text).small().weak());
                                             }
                                             semantic::SemState::Ready => {
-                                                ui.label(egui::RichText::new("модель готова").small());
+                                                ui.label(egui::RichText::new(i18n::t("модель готова")).small());
                                             }
                                             semantic::SemState::Failed(e) => {
-                                                ui.label(egui::RichText::new(format!("ошибка: {e}")).small().weak());
+                                                ui.label(egui::RichText::new(i18n::fmt(i18n::t("ошибка: {e}"), &[&e])).small().weak());
                                             }
                                             semantic::SemState::Off => {
                                                 if self.cfg.semantic_links {
-                                                    ui.label(egui::RichText::new("включится при следующем запуске").small().weak());
+                                                    ui.label(egui::RichText::new(i18n::t("включится при следующем запуске")).small().weak());
                                                 }
                                             }
                                         }
@@ -4429,32 +4461,30 @@ impl eframe::App for App {
                                         self.start_semantic(ctx);
                                     }
                                     ui.label(egui::RichText::new(
-                                        "Нейросетевая модель эмбеддингов связывает записи по смыслу,\n\
-                                        даже если слова разные (синонимы, перефразирование).\n\
-                                        Скачивается один раз (~250 МБ) и работает полностью локально."
+                                        i18n::t("Нейросетевая модель эмбеддингов связывает записи по смыслу,\nдаже если слова разные (синонимы, перефразирование).\nСкачивается один раз (~250 МБ) и работает полностью локально.")
                                     ).small().weak());
                                 });
 
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Метки");
+                                    ui.heading(i18n::t("Метки"));
                                     let tag_colors = self.cfg.tag_colors.clone();
                                     let counts = tag_counts(&self.entries);
                                     if counts.is_empty() {
                                         ui.label(egui::RichText::new(
-                                            "Меток пока нет — создавайте их в журнале кнопкой «+ метка» у записи."
+                                            i18n::t("Меток пока нет — создавайте их в журнале кнопкой «+ метка» у записи.")
                                         ).small().weak());
                                     } else {
                                         for (t, n) in counts {
                                             ui.horizontal(|ui| {
                                                 let c = tag_color(&t, &tag_colors);
                                                 ui.add(tag_chip(&t, c, 12.5));
-                                                ui.weak(format!("— {n} {}", if n == 1 { "запись" } else if n < 5 { "записи" } else { "записей" }));
+                                                ui.weak(i18n::fmt(i18n::t("— {} {}"), &[&n, &i18n::entries_word(n)]));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    if ui.small_button("Удалить").clicked() {
+                                                    if ui.small_button(i18n::t("Удалить")).clicked() {
                                                         self.tag_delete_confirm = Some(t.clone());
                                                     }
-                                                    if ui.small_button("Изменить").clicked() {
+                                                    if ui.small_button(i18n::t("Изменить")).clicked() {
                                                         self.tag_edit_input = t.clone();
                                                         self.tag_edit_color = self.cfg.tag_colors.get(&t).copied().unwrap_or(0);
                                                         self.tag_edit = Some(t.clone());
@@ -4467,35 +4497,32 @@ impl eframe::App for App {
 
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Перенос журнала");
+                                    ui.heading(i18n::t("Перенос журнала"));
                                     ui.label(egui::RichText::new(
-                                        "Экспорт сохраняет записи в файл JSON открытым текстом —\n\
-                                        храните его как личный документ и удаляйте после переноса."
+                                        i18n::t("Экспорт сохраняет записи в файл JSON открытым текстом —\nхраните его как личный документ и удаляйте после переноса.")
                                     ).small().weak());
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if ui.button("Экспорт…").clicked() {
+                                        if ui.button(i18n::t("Экспорт…")).clicked() {
                                             match export_journal(&self.entries) {
-                                                Ok(path) => self.status = format!("журнал сохранён: {}", path.display()),
-                                                Err(e) if e != "отменено" => self.status = format!("экспорт: {e}"),
+                                                Ok(path) => self.status = i18n::fmt(i18n::t("журнал сохранён: {}"), &[&(path.display())]),
+                                                Err(e) if e != "отменено" => self.status = i18n::fmt(i18n::t("экспорт: {e}"), &[&e]),
                                                 _ => {}
                                             }
                                         }
-                                        if ui.button("Импорт…").clicked() {
+                                        if ui.button(i18n::t("Импорт…")).clicked() {
                                             match import_journal(&mut self.entries, &mut self.next_id) {
                                                 Ok((added, dupes)) => {
                                                     self.links_dirty |= added > 0;
                                                     self.save_journal_now();
-                                                    self.status = format!(
-                                                        "импорт: добавлено {added}, дублей пропущено {dupes}"
-                                                    );
+                                                    self.status = i18n::fmt(i18n::t("импорт: добавлено {added}, дублей пропущено {dupes}"), &[&added, &dupes]);
                                                 }
-                                                Err(e) if e != "отменено" => self.status = format!("импорт: {e}"),
+                                                Err(e) if e != "отменено" => self.status = i18n::fmt(i18n::t("импорт: {e}"), &[&e]),
                                                 _ => {}
                                             }
                                         }
                                         ui.label(egui::RichText::new(
-                                            "при импорте совпадающие записи не дублируются"
+                                            i18n::t("при импорте совпадающие записи не дублируются")
                                         ).small().weak());
                                     });
                                 });
@@ -4503,33 +4530,33 @@ impl eframe::App for App {
                             SettingsPage::Security => {
                                 appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.heading("Код доступа");
+                                    ui.heading(i18n::t("Код доступа"));
                                     if pin_is_set(&self.cfg) {
-                                        ui.label("код установлен — журнал зашифрован");
+                                        ui.label(i18n::t("код установлен — журнал зашифрован"));
                                     } else {
-                                        ui.label("Код не установлен. Журнал хранится открытым текстом.");
+                                        ui.label(i18n::t("Код не установлен. Журнал хранится открытым текстом."));
                                     }
                                     ui.horizontal(|ui| {
-                                        ui.label("Новый код:");
+                                        ui.label(i18n::t("Новый код:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.pin_new1)
                                                 .password(true)
                                                 .desired_width(120.0),
                                         );
-                                        ui.label("ещё раз:");
+                                        ui.label(i18n::t("ещё раз:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.pin_new2)
                                                 .password(true)
                                                 .desired_width(120.0),
                                         );
                                         if ui
-                                            .button(if pin_is_set(&self.cfg) { "Сменить" } else { "Установить" })
+                                            .button(if pin_is_set(&self.cfg) { i18n::t("Сменить") } else { i18n::t("Установить") })
                                             .clicked()
                                         {
                                             if self.pin_new1.len() < 4 {
-                                                self.settings_msg = "минимум 4 символа".into();
+                                                self.settings_msg = i18n::t("минимум 4 символа").into();
                                             } else if self.pin_new1 != self.pin_new2 {
-                                                self.settings_msg = "коды не совпадают".into();
+                                                self.settings_msg = i18n::t("коды не совпадают").into();
                                             } else {
                                                 let salt = crypto::gen_salt();
                                                 self.cfg.pin_auth = crypto::hash_pin_auth(&salt, &self.pin_new1);
@@ -4538,7 +4565,7 @@ impl eframe::App for App {
                                                 save_config(&self.cfg);
                                                 self.pin_new1.clear();
                                                 self.pin_new2.clear();
-                                                self.settings_msg = "код обновлён, журнал перешифрован".into();
+                                                self.settings_msg = i18n::t("код обновлён, журнал перешифрован").into();
                                                 self.journal_dirty = true;
                                             }
                                         }
@@ -4546,17 +4573,17 @@ impl eframe::App for App {
                                     // снятие защиты — только после подтверждения текущим кодом
                                     if pin_is_set(&self.cfg) {
                                         ui.horizontal(|ui| {
-                                            ui.label("Текущий код:");
+                                            ui.label(i18n::t("Текущий код:"));
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut self.pin_remove)
                                                     .password(true)
                                                     .desired_width(120.0),
                                             );
-                                            if ui.button("Убрать защиту").clicked() {
+                                            if ui.button(i18n::t("Убрать защиту")).clicked() {
                                                 let auth =
                                                     crypto::hash_pin_auth(&self.cfg.pin_salt, &self.pin_remove);
                                                 if auth != self.cfg.pin_auth {
-                                                    self.settings_msg = "неверный код — защита оставлена".into();
+                                                    self.settings_msg = i18n::t("неверный код — защита оставлена").into();
                                                 } else {
                                                     self.cfg.pin_auth.clear();
                                                     self.cfg.pin_salt.clear();
@@ -4565,8 +4592,8 @@ impl eframe::App for App {
                                                     self.pin_remove.clear();
                                                     self.journal_dirty = true; // перезапишется открытым
                                                     self.settings_msg =
-                                                        "защита снята, журнал расшифрован".into();
-                                                    log_line("pin снят пользователем");
+                                                        i18n::t("защита снята, журнал расшифрован").into();
+                                                    log_line(i18n::t("pin снят пользователем"));
                                                 }
                                             }
                                         });
@@ -4574,21 +4601,21 @@ impl eframe::App for App {
                                     if pin_is_set(&self.cfg) {
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
-                                            appearance::field(ui, "Клавиша блокировки");
+                                            appearance::field(ui, i18n::t("Клавиша блокировки"));
                                             ui.label(
                                                 egui::RichText::new(&self.cfg.lock_hotkey).monospace(),
                                             );
-                                            if ui.button("Изменить").clicked() {
+                                            if ui.button(i18n::t("Изменить")).clicked() {
                                                 self.capture = Some(HkCapture::Lock);
                                                 self.capture_armed = false;
                                             }
                                             if self.cfg.lock_hotkey == self.cfg.hotkey {
                                                 ui.colored_label(
                                                     egui::Color32::from_rgb(230, 90, 90),
-                                                    "совпадает с клавишей диктовки",
+                                                    i18n::t("совпадает с клавишей диктовки"),
                                                 );
                                             } else {
-                                                ui.weak("мгновенно запирает журнал из любого окна");
+                                                ui.weak(i18n::t("мгновенно запирает журнал из любого окна"));
                                             }
                                         });
                                     }
@@ -4614,27 +4641,27 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("Журнал");
-                    ui.label(format!("Записей: {}", self.entries.len()));
+                    ui.heading(i18n::t("Журнал"));
+                    ui.label(i18n::fmt(i18n::t("Записей: {}"), &[&(self.entries.len())]));
                     ui.separator();
                     // кнопка диктовки прямо из интерфейса — то же самое, что горячая клавиша
-                    let rec_label = if self.recording { "■ Стоп" } else { "● Записать" };
+                    let rec_label = if self.recording { i18n::t("■ Стоп") } else { i18n::t("● Записать") };
                     let rec_btn = if self.recording {
                         egui::Button::new(egui::RichText::new(rec_label).color(egui::Color32::WHITE))
                             .fill(egui::Color32::from_rgb(200, 60, 60))
                     } else {
                         egui::Button::new(rec_label)
                     };
-                    if ui.add(rec_btn).on_hover_text(format!("то же, что клавиша {}", self.cfg.hotkey)).clicked() {
+                    if ui.add(rec_btn).on_hover_text(i18n::fmt(i18n::t("то же, что клавиша {}"), &[&(self.cfg.hotkey)])).clicked() {
                         let _ = self.ctrl_tx.send(());
                     }
                     ui.separator();
-                    if ui.button("Граф").clicked() {
+                    if ui.button(i18n::t("Граф")).clicked() {
                         self.open_graph();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if (!self.filter.is_empty() || self.date_filter.is_some())
-                            && ui.button("Сбросить").clicked()
+                            && ui.button(i18n::t("Сбросить")).clicked()
                         {
                             self.filter.clear();
                             self.date_filter = None;
@@ -4642,22 +4669,22 @@ impl eframe::App for App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
                                 .desired_width(160.0)
-                                .hint_text("Поиск в расшифровках"),
+                                .hint_text(i18n::t("Поиск в расшифровках")),
                         );
                         // фильтр по дате: список дней с количеством заметок
                         let today = chrono::Local::now().date_naive();
                         let yesterday = today.pred_opt().unwrap_or(today);
                         let day_label = |d: chrono::NaiveDate| {
                             if d == today {
-                                "сегодня".to_string()
+                                i18n::t("сегодня").to_string()
                             } else if d == yesterday {
-                                "вчера".to_string()
+                                i18n::t("вчера").to_string()
                             } else {
                                 d.format("%d.%m.%Y").to_string()
                             }
                         };
                         let sel_text = match self.date_filter {
-                            None => "все даты".to_string(),
+                            None => i18n::t("все даты").to_string(),
                             Some(d) => day_label(d),
                         };
                         let mut dates: Vec<(chrono::NaiveDate, usize)> = Vec::new();
@@ -4678,7 +4705,7 @@ impl eframe::App for App {
                             .width(150.0)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(self.date_filter.is_none(), "все даты")
+                                    .selectable_label(self.date_filter.is_none(), i18n::t("все даты"))
                                     .clicked()
                                 {
                                     picked = Some(None);
@@ -4706,20 +4733,13 @@ impl eframe::App for App {
                 if self.entries.is_empty() {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
-                        ui.heading("Здесь появятся расшифровки");
+                        ui.heading(i18n::t("Здесь появятся расшифровки"));
                         if self.bot_running {
-                            ui.label(format!(
-                                "Отправьте голосовое боту или нажмите {} для записи.",
-                                self.cfg.hotkey
-                            ));
+                            ui.label(i18n::fmt(i18n::t("Отправьте голосовое боту или нажмите {} для записи."), &[&(self.cfg.hotkey)]));
                         } else {
-                            ui.label(format!(
-                                "Диктуйте с микрофона клавишей {} — прямо сейчас,\n\
-                                или подключите Telegram-бота в настройках для голосовых сообщений.",
-                                self.cfg.hotkey
-                            ));
+                            ui.label(i18n::fmt(i18n::t("Диктуйте с микрофона клавишей {} — прямо сейчас,\nили подключите Telegram-бота в настройках для голосовых сообщений."), &[&(self.cfg.hotkey)]));
                             ui.add_space(8.0);
-                            if ui.button("Открыть настройки").clicked() {
+                            if ui.button(i18n::t("Открыть настройки")).clicked() {
                                 self.show_settings = true;
                             }
                         }
@@ -4836,9 +4856,9 @@ impl eframe::App for App {
                             if day != last_day {
                                 last_day = day;
                                 let label = match day {
-                                    Some(d) if d == today => "Сегодня".to_string(),
+                                    Some(d) if d == today => i18n::t("Сегодня").to_string(),
                                     Some(d) if d == today.pred_opt().unwrap_or(today) => {
-                                        "Вчера".to_string()
+                                        i18n::t("Вчера").to_string()
                                     }
                                     Some(d) => d.format("%d.%m.%Y").to_string(),
                                     None => "?".into(),
@@ -4861,11 +4881,11 @@ impl eframe::App for App {
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(&time).strong());
                                         ui.label(if e.from == "🎙 микрофон" {
-                                            "Микрофон"
+                                            i18n::t("Микрофон")
                                         } else {
                                             "Telegram"
                                         });
-                                        ui.label(format!("{} с", e.duration));
+                                        ui.label(i18n::fmt(i18n::t("{} с"), &[&(e.duration)]));
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -4878,7 +4898,7 @@ impl eframe::App for App {
                                                     .add(egui::Button::new(
                                                         egui::RichText::new(star).size(17.).color(col),
                                                     ).frame(false))
-                                                    .on_hover_text("избранное")
+                                                    .on_hover_text(i18n::t("избранное"))
                                                     .clicked()
                                                 {
                                                     fav_toggles.push(e.id);
@@ -4890,7 +4910,7 @@ impl eframe::App for App {
                                                         let c = tag_color(tag, &tag_colors);
                                                         if ui
                                                             .add(tag_chip(tag.clone(), c, 12.5))
-                                                            .on_hover_text("изменить метку")
+                                                            .on_hover_text(i18n::t("изменить метку"))
                                                             .clicked()
                                                         {
                                                             create_open = Some(e.id);
@@ -4898,7 +4918,7 @@ impl eframe::App for App {
                                                     } else {
                                                         let plus = ui.add(
                                                             egui::Button::new(
-                                                                egui::RichText::new("+ метка").size(12.5).weak(),
+                                                                egui::RichText::new(i18n::t("+ метка")).size(12.5).weak(),
                                                             )
                                                             .corner_radius(9),
                                                         );
@@ -4931,7 +4951,7 @@ impl eframe::App for App {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(12., 3.);
                                             ui.spacing_mut().interact_size.y = 20.;
-                                            ui.weak(format!("Связи · {}", related.len()));
+                                            ui.weak(i18n::fmt(i18n::t("Связи · {}"), &[&(related.len())]));
                                             for &(other, score) in related.iter().take(2) {
                                                 let (date, title) = &summaries[&other];
                                                 let label = if title.is_empty() { date } else { title };
@@ -4940,7 +4960,7 @@ impl eframe::App for App {
                                                 if link.hovered() { preview = Some((other, score)); set_hover_entry(other); }
                                             }
                                             if related.len() > 2 {
-                                                if ui.link(format!("Ещё {}", related.len() - 2)).clicked() {
+                                                if ui.link(i18n::fmt(i18n::t("Ещё {}"), &[&(related.len() - 2)])).clicked() {
                                                     panel_open = Some((e.id, None));
                                                 }
                                             }
@@ -4949,13 +4969,13 @@ impl eframe::App for App {
                                     ui.add_space(2.);
                                     ui.horizontal(|ui| {
                                         let action = |label| egui::Button::new(label).min_size(egui::vec2(96., 32.)).corner_radius(6);
-                                        if ui.add(action("Копировать")).clicked() {
+                                        if ui.add(action(i18n::t("Копировать"))).clicked() {
                                             copy_req = Some(e.text.clone());
                                         }
                                         let edit_label = if e.editing {
-                                            "Готово"
+                                            i18n::t("Готово")
                                         } else {
-                                            "Изменить"
+                                            i18n::t("Изменить")
                                         };
                                         if ui.add(action(edit_label)).clicked() {
                                             e.editing = !e.editing;
@@ -4966,7 +4986,7 @@ impl eframe::App for App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.add(egui::Button::new(egui::RichText::new("Удалить"))
+                                                if ui.add(egui::Button::new(egui::RichText::new(i18n::t("Удалить")))
                                                     .min_size(egui::vec2(96., 32.)).corner_radius(6)).clicked() {
                                                     confirm_id = Some(e.id);
                                                 }
@@ -4988,7 +5008,7 @@ impl eframe::App for App {
                             ui.add_space(30.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new("ничего не найдено")
+                                    egui::RichText::new(i18n::t("ничего не найдено"))
                                     .color(egui::Color32::GRAY),
                                 );
                             });
@@ -5011,7 +5031,7 @@ impl eframe::App for App {
                 }
                 if let Some(text) = copy_req {
                     let _ = paste::copy_only(&text);
-                    self.paste_log = "скопировано в буфер".into();
+                    self.paste_log = i18n::t("скопировано в буфер").into();
                 }
                 if edit_done {
                     self.links_dirty = true;
@@ -5185,9 +5205,11 @@ fn main() -> eframe::Result<()> {
     if args.len() >= 2 && args[1] == "--test-bot" {
         std::process::exit(cli_test_bot());
     }
+    // язык интерфейса — до первой видимой строки
+    i18n::apply(&load_config().ui_language);
     if !single_instance_guard() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION};
-        let text: Vec<u16> = "Resh Voice уже запущен — ищите иконку в трее."
+        let text: Vec<u16> = i18n::t("Resh Voice уже запущен — ищите иконку в трее.")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -5211,12 +5233,26 @@ fn main() -> eframe::Result<()> {
         log_line(&format!("PANIC: {info}"));
         default_hook(info);
     }));
-    log_line("запуск приложения");
+    log_line(i18n::t("запуск приложения"));
+    let icon_data = image::load_from_memory(include_bytes!("../assets/icon64.png"))
+        .ok()
+        .map(|im| {
+            let rgba = im.to_rgba8();
+            egui::IconData {
+                rgba: rgba.as_raw().clone(),
+                width: rgba.width(),
+                height: rgba.height(),
+            }
+        });
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title(i18n::t("Resh Voice — голосовой ввод"))
+        .with_min_inner_size([740.0, 500.0])
+        .with_inner_size([920.0, 720.0]);
+    if let Some(ic) = icon_data {
+        vp = vp.with_icon(std::sync::Arc::new(ic));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Resh Voice — голосовой ввод")
-            .with_min_inner_size([740.0, 500.0])
-            .with_inner_size([920.0, 720.0]),
+        viewport: vp,
         ..Default::default()
     };
     eframe::run_native("resh-voice", options, Box::new(|cc| {

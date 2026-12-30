@@ -78,12 +78,12 @@ pub fn spawn_check(tx: Sender<UpdMsg>, ctx: eframe::egui::Context) {
 }
 
 fn check_blocking() -> Result<Option<(String, String, String)>, String> {
-    let resp = agent()?.get(VERSION_URL).call().map_err(|e| format!("нет связи: {e}"))?;
+    let resp = agent()?.get(VERSION_URL).call().map_err(|e| crate::i18n::fmt(crate::i18n::t("нет связи: {e}"), &[&e]))?;
     let text = resp.into_string().map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("плохой ответ: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| crate::i18n::fmt(crate::i18n::t("плохой ответ: {e}"), &[&e]))?;
     let version = v["version"].as_str().unwrap_or("").to_string();
     if version.is_empty() {
-        return Err("в ответе нет версии".into());
+        return Err(crate::i18n::t("в ответе нет версии").into());
     }
     if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
@@ -136,7 +136,7 @@ fn download_blocking(url: &str, tx: &Sender<UpdMsg>) -> Result<(), String> {
     drop(file);
     if done < 100_000 {
         let _ = std::fs::remove_file(&part);
-        return Err("файл слишком маленький — загрузка оборвалась".into());
+        return Err(crate::i18n::t("файл слишком маленький — загрузка оборвалась").into());
     }
     std::fs::rename(&part, &staged).map_err(|e| e.to_string())?;
     Ok(())
@@ -146,7 +146,7 @@ fn download_blocking(url: &str, tx: &Sender<UpdMsg>) -> Result<(), String> {
 pub fn install_and_restart() -> Result<(), String> {
     let staged = staged_path();
     if !staged.exists() {
-        return Err("обновление не скачано".into());
+        return Err(crate::i18n::t("обновление не скачано").into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let pid = std::process::id();

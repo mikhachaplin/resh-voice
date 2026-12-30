@@ -58,14 +58,14 @@ pub fn start_capture(device_name: &str) -> Result<CaptureSession, String> {
         None
     }
     .or_else(|| host.default_input_device());
-    let device = device.ok_or("нет входного устройства")?;
+    let device = device.ok_or(crate::i18n::t("нет входного устройства"))?;
     let real_name = device.name().unwrap_or_else(|_| "?".into());
-    crate::log_line(&format!("mic: захват с «{real_name}»"));
+    crate::log_line(&crate::i18n::fmt(crate::i18n::t("mic: захват с «{real_name}»"), &[&real_name]));
 
     let default = device.default_input_config().map_err(|e| format!("config: {e}"))?;
     let sample_rate = default.sample_rate().0;
     let channels = default.channels() as usize;
-    crate::log_line(&format!("mic: {sample_rate} Гц, {channels} каналов"));
+    crate::log_line(&crate::i18n::fmt(crate::i18n::t("mic: {sample_rate} Гц, {channels} каналов"), &[&sample_rate, &channels]));
 
     let buf = Arc::new(Mutex::new(Vec::<f32>::new()));
     let buf2 = buf.clone();
@@ -117,7 +117,7 @@ impl CaptureSession {
             b.clone()
         };
         if raw.len() < self.sample_rate as usize / 4 {
-            return Err("запись слишком короткая".into());
+            return Err(crate::i18n::t("запись слишком короткая").into());
         }
         resample_to_16k(&raw, self.sample_rate)
     }

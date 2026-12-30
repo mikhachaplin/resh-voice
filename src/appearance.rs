@@ -24,10 +24,10 @@ impl Appearance {
     pub fn picker(&mut self, ui: &mut Ui) -> bool {
         let old = *self;
         ui.horizontal(|ui| {
-            ui.label("Тема");
-            ui.selectable_value(self, Self::Auto, "Как в Windows");
-            ui.selectable_value(self, Self::Light, "Светлая");
-            ui.selectable_value(self, Self::Dark, "Тёмная");
+            ui.label(crate::i18n::t("Тема"));
+            ui.selectable_value(self, Self::Auto, crate::i18n::t("Как в Windows"));
+            ui.selectable_value(self, Self::Light, crate::i18n::t("Светлая"));
+            ui.selectable_value(self, Self::Dark, crate::i18n::t("Тёмная"));
         });
         if old != *self {
             self.apply(ui.ctx());

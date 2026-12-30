@@ -64,6 +64,10 @@ The whole distribution is **a single exe** — speech models (~36 MB) download a
 
 Resh Voice is fully portable. All data — settings, journal, links, downloaded models — lives in the exe's own folder. Nothing is written to the registry, AppData or anywhere else. This means you can copy the folder to a USB flash drive, plug it into any Windows PC at work or at a friend's, and continue exactly where you left off: your journal, your tags, your settings travel with you. An installer is also available for those who prefer shortcuts in the Start menu — but even the installed copy keeps everything in its own folder.
 
+## Interface language
+
+The interface is bilingual: Russian and English. On startup the app follows the system language — Russian for Russian/Ukrainian/Belarusian Windows, English otherwise. You can override it any time in Settings → General → Interface language.
+
 ## Quick copying
 
 **Ctrl+C while hovering any entry card** copies its full text — no need to open the entry or select anything. Works in the journal, in the links side panel and on graph nodes.
@@ -167,6 +171,10 @@ Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-jou
 ## Portable по устройству
 
 Resh Voice полностью portable. Все данные — настройки, журнал, связи, скачанные модели — лежат в папке самой программы. Ничего не пишется в реестр, AppData или другие системные места. Это значит, что папку можно скопировать на флешку, воткнуть в любой Windows-компьютер на работе или у друзей — и продолжить ровно с того места, где остановились: журнал, метки и настройки путешествуют вместе с вами. Для тех, кто привык к ярлыкам в меню «Пуск», есть установщик — но даже установленная копия хранит всё в своей папке.
+
+## Язык интерфейса
+
+Интерфейс двуязычный: русский и английский. При запуске программа следует языку системы — русский для русской/украинской/белорусской Windows, иначе английский. Всегда можно переключить вручную: Настройки → Общие → Язык интерфейса.
 
 ## Быстрое копирование
 

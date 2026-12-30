@@ -74,7 +74,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // двойной клик левой — тоже открывает окно
                 let state = STATE_PTR as *const TrayState;
                 if !state.is_null() {
-                    crate::log_line("tray: двойной клик");
+                    crate::log_line(crate::i18n::t("tray: двойной клик"));
                     let _ = (*state).tx.send(TrayCmd::Open);
                 }
             }
@@ -103,9 +103,9 @@ unsafe fn show_menu(hwnd: HWND) {
         crate::log_line("tray: CreatePopupMenu failed");
         return;
     }
-    let open_w: Vec<u16> = "Открыть\0".encode_utf16().collect();
-    let copy_w: Vec<u16> = "Копировать последнюю\0".encode_utf16().collect();
-    let quit_w: Vec<u16> = "Выход\0".encode_utf16().collect();
+    let open_w: Vec<u16> = crate::i18n::t("Открыть").encode_utf16().chain(std::iter::once(0)).collect();
+    let copy_w: Vec<u16> = crate::i18n::t("Копировать последнюю").encode_utf16().chain(std::iter::once(0)).collect();
+    let quit_w: Vec<u16> = crate::i18n::t("Выход").encode_utf16().chain(std::iter::once(0)).collect();
     AppendMenuW(menu, MF_STRING, ID_OPEN as usize, open_w.as_ptr());
     AppendMenuW(menu, MF_STRING, ID_COPY as usize, copy_w.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -129,15 +129,15 @@ unsafe fn show_menu(hwnd: HWND) {
 
     match cmd as u32 {
         ID_OPEN => {
-            crate::log_line("tray: команда Открыть");
+            crate::log_line(crate::i18n::t("tray: команда Открыть"));
             let _ = (*state).tx.send(TrayCmd::Open);
         }
         ID_COPY => {
-            crate::log_line("tray: команда Копировать");
+            crate::log_line(crate::i18n::t("tray: команда Копировать"));
             let _ = (*state).tx.send(TrayCmd::Copy);
         }
         ID_QUIT => {
-            crate::log_line("tray: команда Выход");
+            crate::log_line(crate::i18n::t("tray: команда Выход"));
             let _ = (*state).tx.send(TrayCmd::Quit);
         }
         _ => {}
@@ -171,7 +171,7 @@ pub fn spawn_tray(tx: UiSender<TrayCmd>) -> Option<isize> {
     std::thread::spawn(move || unsafe {
         let hicon = load_icon();
         if hicon == 0 {
-            crate::log_line("tray: иконка не загружена");
+            crate::log_line(crate::i18n::t("tray: иконка не загружена"));
             return;
         }
         let state = Box::new(TrayState { tx });
@@ -213,7 +213,7 @@ pub fn spawn_tray(tx: UiSender<TrayCmd>) -> Option<isize> {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = hicon as *mut core::ffi::c_void;
-        let tip: Vec<u16> = "Resh Voice — голосовой ввод"
+        let tip: Vec<u16> = crate::i18n::t("Resh Voice — голосовой ввод")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -223,7 +223,7 @@ pub fn spawn_tray(tx: UiSender<TrayCmd>) -> Option<isize> {
             crate::log_line("tray: Shell_NotifyIconW failed");
             return;
         }
-        crate::log_line("tray: иконка в трее");
+        crate::log_line(crate::i18n::t("tray: иконка в трее"));
         let _ = ready.send(hwnd as isize);
 
         let mut msg: MSG = std::mem::zeroed();

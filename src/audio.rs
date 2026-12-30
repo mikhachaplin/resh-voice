@@ -42,7 +42,7 @@ pub fn decode_to_16k(data: &[u8]) -> Result<Vec<f32>, String> {
     }
 
     if interleaved.len() < channels * 100 {
-        return Err("пустое аудио после декодирования".into());
+        return Err(crate::i18n::t("пустое аудио после декодирования").into());
     }
 
     // сводим в моно, отбрасывая pre_skip сэмплов с начала (требование RFC 7845)
