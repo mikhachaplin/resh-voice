@@ -18,6 +18,17 @@ mod telegram;
 mod tray;
 
 use serde::{Deserialize, Serialize};
+
+// id записи под курсором в этом кадре (0 — нет). Копирование по Ctrl+C.
+thread_local! {
+    static HOVER_ENTRY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn set_hover_entry(id: u64) {
+    HOVER_ENTRY.with(|c| c.set(id));
+}
+fn get_hover_entry() -> u64 {
+    HOVER_ENTRY.with(|c| c.get())
+}
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -522,6 +533,7 @@ fn push_card(ui: &mut egui::Ui, info: &PanelInfo, base: u64, id: u64, score: f32
     );
     if click.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        set_hover_entry(id);
     }
     if click.clicked() {
         *push = Some(id);
@@ -711,11 +723,87 @@ struct AsrEngine {
     models: tinyasr::Models,
 }
 
+/// Скачать .gz с сервера и распаковать в dest. Прогресс — в колбэк (0..100).
+fn download_gz(url: &str, dest: &PathBuf, progress: &dyn Fn(u32)) -> Result<(), String> {
+    use std::io::Read;
+    let connector = ureq::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    let agent = ureq::AgentBuilder::new()
+        .tls_connector(std::sync::Arc::new(connector))
+        .build();
+    let resp = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let total: u64 = resp
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut reader = resp.into_reader();
+    let part = dest.with_extension("part");
+    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut gz = flate2::write::GzDecoder::new(&mut file);
+        let mut buf = [0u8; 65536];
+        let mut done: u64 = 0;
+        let mut last_pct = 0u32;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            gz.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            done += n as u64;
+            if total > 0 {
+                let pct = (done * 100 / total).min(100) as u32;
+                if pct != last_pct {
+                    last_pct = pct;
+                    progress(pct);
+                }
+            }
+        }
+        gz.finish().map_err(|e| e.to_string())?;
+    }
+    drop(file);
+    std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 impl AsrEngine {
-    fn load() -> Result<Self, String> {
-        let dir = PathBuf::from(r"D:\AI\Qwen4\agent\data\tinyasr-models");
+    /// Модели лежат рядом с exe в models/tinyasr — программа полностью portable.
+    /// При первом запуске недостающие файлы скачиваются с сервера (~36 МБ в gzip).
+    fn model_dir() -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("models")
+            .join("tinyasr")
+    }
+
+    fn load(progress: Option<&dyn Fn(u32)>) -> Result<Self, String> {
+        let dir = Self::model_dir();
         let asr = dir.join("en-ru-uk.tzf");
         let vad = dir.join("silero_vad.onnx");
+        let para = dir.join("tinypar.tpar");
+        let missing: Vec<&str> = [
+            ("en-ru-uk.tzf", &asr),
+            ("silero_vad.onnx", &vad),
+            ("tinypar.tpar", &para),
+        ]
+        .iter()
+        .filter(|(_, p)| !p.exists())
+        .map(|(n, _)| *n)
+        .collect();
+        if !missing.is_empty() {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let base = "https://resh-team.ru/uploads/models/tinyasr";
+            for name in missing {
+                let url = format!("{base}/{name}.gz");
+                let dest = dir.join(name);
+                let nop = |_| {};
+                let cb = progress.unwrap_or(&nop);
+                download_gz(&url, &dest, &cb)
+                    .map_err(|e| format!("не скачалась модель {name}: {e}"))?;
+            }
+        }
         if !asr.exists() || !vad.exists() {
             return Err(format!("нет файлов модели в {}", dir.display()));
         }
@@ -773,6 +861,10 @@ struct App {
     bot_running: bool,
     stop_flag: Arc<AtomicBool>,
     paste_log: String,
+    prev_status: String,
+    prev_paste: String,
+    status_at: f64,
+    paste_at: f64,
     recording: bool,
     rec_level: f32,
     // защита и состояние интерфейса
@@ -976,13 +1068,22 @@ fn spawn_pipeline(cfg: Config, tx: tray::UiSender<PipeMsg>, stop: Arc<AtomicBool
         }
 
         let mut owner: i64 = cfg.allowed_user_id;
-        let engine = match AsrEngine::load() {
+        let asr_dir = AsrEngine::model_dir();
+        let need_download = !asr_dir.join("en-ru-uk.tzf").exists();
+        let engine = match AsrEngine::load(Some(&|pct| {
+            let _ = tx.send(PipeMsg::Status(format!(
+                "скачиваю модель распознавания… {pct}%"
+            )));
+        })) {
             Ok(e) => Some(e),
             Err(e) => {
                 let _ = tx.send(PipeMsg::Status(format!("модель не загружена: {e}")));
                 None
             }
         };
+        if need_download && engine.is_some() {
+            let _ = tx.send(PipeMsg::Status("модель скачана".into()));
+        }
         let hotwords: Vec<String> = cfg
             .hotwords
             .split(',')
@@ -1297,6 +1398,10 @@ impl App {
             status: "запуск…".into(),
             stop_flag: Arc::new(AtomicBool::new(false)),
             paste_log: String::new(),
+            prev_status: String::new(),
+            prev_paste: String::new(),
+            status_at: 0.0,
+            paste_at: 0.0,
         };
         if app.cfg.semantic_links {
             app.start_semantic(&cc.egui_ctx);
@@ -1695,6 +1800,39 @@ impl App {
             self.tag_edit = None;
             ctx.request_repaint();
         }
+    }
+
+    /// Плавающий тост со статусом вместо нижней панели: виден несколько секунд
+    /// после смены текста, потом исчезает. Логи при этом всегда пишутся в файл.
+    fn status_toast(&self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let show_status = !self.status.is_empty() && now - self.status_at < 4.0;
+        let show_paste = !self.paste_log.is_empty() && now - self.paste_at < 4.0;
+        if !show_status && !show_paste {
+            return;
+        }
+        // без свежих событий не висим вечно: просим перерисовку, чтобы тост погас вовремя
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let screen = ctx.screen_rect();
+        egui::Area::new("status_toast".into())
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
+            .show(ctx, |ui| {
+                egui::Frame::window(&ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(screen.width().min(520.0));
+                        if show_status {
+                            ui.label(egui::RichText::new(&self.status).size(13.0));
+                        }
+                        if show_paste {
+                            ui.label(
+                                egui::RichText::new(&self.paste_log).size(13.0).weak(),
+                            );
+                        }
+                    });
+            });
+        let _ = screen;
     }
 
     /// Пошаговый мастер подключения Telegram-бота: слева скриншот шага,
@@ -2243,7 +2381,8 @@ impl App {
 
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         if let Some(&cur) = history.last() {
-                            // режим просмотра записи
+                            // режим просмотра записи — Ctrl+C копирует её текст
+                            set_hover_entry(cur);
                             if let Some((ts, text, from, tags, dur)) = info.get(&cur) {
                                 ui.weak(format!("{} · {} · {} с", fmt_entry_date(*ts), from, dur));
                                 ui.add_space(4.0);
@@ -2637,6 +2776,9 @@ impl App {
                     clicked = Some(*id);
                 }
                 let hovered = node_resp.hovered();
+                if hovered {
+                    set_hover_entry(*id);
+                }
                 let is_sel = selected == Some(*id);
                 let is_src = linking == Some(*id);
                 let tags = node_tags.get(id);
@@ -3414,7 +3556,9 @@ impl eframe::App for App {
                 PipeMsg::Status(s) => {
                     // страховка: токен не должен попадать ни в UI, ни в лог
                     let s = telegram::scrub_token(&self.cfg.telegram_token, &s);
-                    log_line(&format!("status: {s}"));
+                    if !s.ends_with('%') {
+                        log_line(&format!("status: {s}"));
+                    }
                     self.status = s;
                 }
                 PipeMsg::OwnerBound { user_id, name } => {
@@ -3437,6 +3581,32 @@ impl eframe::App for App {
             std::process::exit(0);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+
+        // Ctrl+C над карточкой записи — копирует весь её текст в буфер
+        let hover_id = get_hover_entry();
+        set_hover_entry(0);
+        if hover_id != 0 && !ctx.wants_keyboard_input() {
+            let copy = ctx.input(|i| {
+                i.key_pressed(egui::Key::C) && i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt
+            });
+            if copy {
+                if let Some(e) = self.entries.iter().find(|e| e.id == hover_id) {
+                    let text = e.text.clone();
+                    ctx.copy_text(text);
+                    self.status = "текст записи скопирован".into();
+                }
+            }
+        }
+        // свежесть статуса/вставки для тоста
+        let now = ctx.input(|i| i.time);
+        if self.status != self.prev_status {
+            self.status_at = now;
+            self.prev_status = self.status.clone();
+        }
+        if self.paste_log != self.prev_paste {
+            self.paste_at = now;
+            self.prev_paste = self.paste_log.clone();
+        }
 
         // оверлей записи живёт поверх всех экранов, даже заблокированных
         if self.recording {
@@ -3513,6 +3683,7 @@ impl eframe::App for App {
         self.capture_dialog(ctx);
         self.update_notify_ui(ctx);
         self.bot_wizard_ui(ctx);
+        self.status_toast(ctx);
         if self.locked {
             appearance::access(ctx, 330., |ui| {
                 ui.heading("Журнал заблокирован");
@@ -3613,18 +3784,6 @@ impl eframe::App for App {
                 }
             });
         });
-
-        egui::TopBottomPanel::bottom("bottom")
-            .frame(bar)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(&self.status);
-                    if !self.paste_log.is_empty() {
-                        ui.separator();
-                        ui.label(&self.paste_log);
-                    }
-                });
-            });
 
         if self.show_news {
             egui::CentralPanel::default()
@@ -4013,6 +4172,10 @@ impl eframe::App for App {
                                         } else {
                                             ui.weak("нажмите «Изменить» и затем само сочетание");
                                         }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        appearance::field(ui, "Копирование");
+                                        ui.weak("Ctrl+C над карточкой записи — копирует весь её текст в буфер (в журнале, в панели связей и в графе)");
                                     });
                                     ui.horizontal(|ui| {
                                         appearance::field(ui, "Микрофон");
@@ -4681,7 +4844,7 @@ impl eframe::App for App {
                                 .unwrap_or_else(|| "?".into());
 
                             ui.push_id(e.id, |ui| {
-                                appearance::card(ui).show(ui, |ui| {
+                                let card_frame = appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(&time).strong());
@@ -4762,7 +4925,7 @@ impl eframe::App for App {
                                                 let label = if title.is_empty() { date } else { title };
                                                 let link = ui.link(egui::RichText::new(label).size(14.));
                                                 if link.clicked() { panel_open = Some((e.id, Some(other))); }
-                                                if link.hovered() { preview = Some((other, score)); }
+                                                if link.hovered() { preview = Some((other, score)); set_hover_entry(other); }
                                             }
                                             if related.len() > 2 {
                                                 if ui.link(format!("Ещё {}", related.len() - 2)).clicked() {
@@ -4799,6 +4962,9 @@ impl eframe::App for App {
                                         );
                                     });
                                 });
+                                if ui.rect_contains_pointer(card_frame.response.rect) {
+                                    set_hover_entry(e.id);
+                                }
                                 if scroll_target == Some(e.id) {
                                     ui.scroll_to_cursor(Some(egui::Align::Center));
                                     scrolled = true;
@@ -4925,7 +5091,7 @@ fn cli_test(path: &str) -> i32 {
         pcm.len(),
         pcm.len() as f32 / 16000.0
     );
-    let engine = match AsrEngine::load() {
+    let engine = match AsrEngine::load(None) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("model: {e}");

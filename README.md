@@ -58,7 +58,15 @@ Cloud speech services (Google, Yandex) send your voice to third parties and char
 | Encryption | AES-256-GCM, keys derived via SHA-256 with domain separation |
 | News backend | Node.js/Express + SQLite at resh-team.ru |
 
-The whole distribution is **a single exe (~9.5 MB) + models folder (~41 MB)** — no external dependencies to install.
+The whole distribution is **a single exe** — speech models (~36 MB) download automatically on first launch; no external dependencies to install.
+
+## Portable by design
+
+Resh Voice is fully portable. All data — settings, journal, links, downloaded models — lives in the exe's own folder. Nothing is written to the registry, AppData or anywhere else. This means you can copy the folder to a USB flash drive, plug it into any Windows PC at work or at a friend's, and continue exactly where you left off: your journal, your tags, your settings travel with you. An installer is also available for those who prefer shortcuts in the Start menu — but even the installed copy keeps everything in its own folder.
+
+## Quick copying
+
+**Ctrl+C while hovering any entry card** copies its full text — no need to open the entry or select anything. Works in the journal, in the links side panel and on graph nodes.
 
 ## Build
 
@@ -68,13 +76,13 @@ Requires Rust with the `stable-x86_64-pc-windows-gnu` toolchain:
 rustup run stable-x86_64-pc-windows-gnu cargo build --release
 ```
 
-Place the `models/` folder next to the exe: `en-ru-uk.tzf` (recognition model, ru/en/uk) and `silero_vad.onnx` (voice activity detection).
+Speech models (`models/tinyasr/` next to the exe) download automatically on first launch — about 36 MB compressed. To run fully offline or from a flash drive without re-downloading, copy the `models` folder along with the exe.
 
 ## Usage
 
 1. Run `resh-voice.exe`. On first launch it offers to protect the journal with a passcode (you can skip — it won't ask again; can be enabled later in settings).
-2. Microphone dictation works immediately: `Ctrl+Shift+D` — start/stop.
-3. For Telegram input: paste a bot token in settings, message the bot — you become the owner.
+2. Right after the passcode step a **connection wizard** opens: five illustrated steps that walk you through creating a Telegram bot in @BotFather and pasting the token — takes about two minutes.
+3. Microphone dictation works immediately: `Ctrl+Shift+D` — start/stop.
 4. Top tabs: **Journal · News · Settings · About**; the graph opens from the journal.
 
 ## Code structure
@@ -154,7 +162,15 @@ Data lives next to the exe: `dictaphone-config.json` (settings), `dictaphone-jou
 | Шифрование | AES-256-GCM, ключи из кода через SHA-256 с доменным разделением |
 | Серверная часть новостей | Node.js/Express + SQLite на resh-team.ru, публикация через админку сайта |
 
-Весь дистрибутив — **один exe (~9,5 МБ) + папка models (~41 МБ)**, без установки внешних зависимостей.
+Весь дистрибутив — **один exe** — модели распознавания (~36 МБ) скачиваются автоматически при первом запуске; внешних зависимостей устанавливать не нужно.
+
+## Portable по устройству
+
+Resh Voice полностью portable. Все данные — настройки, журнал, связи, скачанные модели — лежат в папке самой программы. Ничего не пишется в реестр, AppData или другие системные места. Это значит, что папку можно скопировать на флешку, воткнуть в любой Windows-компьютер на работе или у друзей — и продолжить ровно с того места, где остановились: журнал, метки и настройки путешествуют вместе с вами. Для тех, кто привык к ярлыкам в меню «Пуск», есть установщик — но даже установленная копия хранит всё в своей папке.
+
+## Быстрое копирование
+
+**Ctrl+C над любой карточкой записи** копирует весь её текст — не нужно ни открывать запись, ни выделять. Работает в журнале, в боковой панели связей и на узлах графа.
 
 ## Сборка
 
@@ -168,16 +184,13 @@ rustup run stable-x86_64-pc-windows-gnu cargo build --release
 > Внимание: в Git Bash `/usr/bin/link` (coreutils) маскируется под MSVC link.exe —
 > при ошибках линковки собирайте через PowerShell/cmd или уберите Git из PATH.
 
-Рядом с exe должна лежать папка `models/` с файлами:
-
-- `en-ru-uk.tzf` — модель распознавания (ru/en/uk)
-- `silero_vad.onnx` — детектор речи
+Модели распознавания (`models/tinyasr/` рядом с exe) скачиваются автоматически при первом запуске — около 36 МБ в сжатом виде. Для работы офлайн или с флешки без повторного скачивания скопируйте папку `models` вместе с exe.
 
 ## Использование
 
 1. Запустите `resh-voice.exe`. При первом запуске предложит защитить журнал кодом (можно пропустить — больше не спросит; включить можно позже в настройках).
-2. Диктовка с микрофона работает сразу: `Ctrl+Shift+D` — старт/стоп.
-3. Для Telegram-ввода: вставьте токен бота в настройках, напишите боту — вы станете владельцем.
+2. Сразу после шага с кодом открывается **мастер подключения**: пять шагов с картинками — от создания бота в @BotFather до вставки токена. Две минуты — и бот подключён.
+3. Диктовка с микрофона работает сразу: `Ctrl+Shift+D` — старт/стоп.
 4. Вкладки сверху: **Журнал · Новости · Настройки · О разработчике**; граф открывается из журнала.
 
 ## Структура кода
@@ -197,6 +210,10 @@ src/
 ```
 
 Данные хранятся рядом с exe: `dictaphone-config.json` (настройки), `dictaphone-journal.bin` (журнал, опционально зашифрован), `dictaphone-links.json` (ручные связи), `resh-voice-news.json` (кэш новостей).
+
+## Лицензия / License
+
+**Apache License 2.0** — свободное использование, включая коммерческое, с сохранением уведомления об авторстве. Полный текст в файле [LICENSE](LICENSE).
 
 ## Связанные проекты
 
