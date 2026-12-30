@@ -539,6 +539,34 @@ struct LinkPanel {
     search: String,
 }
 
+/// Усекает текст так, чтобы он занимал не больше `max_lines` строк при заданной
+/// ширине — многоточие в конце. Раскладка галочек в egui кэшируется, так что
+/// повторные прогоны бинарного поиска по кадрам почти бесплатны.
+fn truncate_lines(ui: &egui::Ui, text: &str, size: f32, width: f32, max_lines: usize) -> String {
+    let font = egui::FontId::proportional(size);
+    let probe = |s: String| {
+        ui.fonts(|f| f.layout(s, font.clone(), egui::Color32::WHITE, width))
+            .rows
+            .len()
+    };
+    if probe(text.to_string()) <= max_lines {
+        return text.to_string();
+    }
+    let total = text.chars().count();
+    let (mut lo, mut hi) = (0usize, total);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand: String = text.chars().take(mid).collect();
+        if probe(format!("{}…", cand.trim_end())) <= max_lines {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut: String = text.chars().take(lo).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// Дата записи коротко для карточек и превью.
 fn fmt_entry_date(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
@@ -928,8 +956,12 @@ struct App {
     window: tray::Window,
     filter: String,
     confirm_delete: Option<u64>,
+    /// полноэкранное чтение записи по клику на карточку
+    reading_entry: Option<u64>,
+    /// чтение только что открыто: первый кадр игнорируем закрытие,
+    /// иначе модалка мгновенно схлопывается тем же кликом, что её открыл
+    reading_just_opened: bool,
     expanded_links: std::collections::HashSet<u64>,
-    expanded_entries: std::collections::HashSet<u64>,
     tag_filter: TagFilter,
     graph_scope: TagFilter,
     graph_pos_cache: std::collections::HashMap<String, std::collections::HashMap<u64, egui::Pos2>>,
@@ -1368,8 +1400,9 @@ impl App {
             window,
             filter: String::new(),
             confirm_delete: None,
+            reading_entry: None,
+            reading_just_opened: false,
             expanded_links: Default::default(),
-            expanded_entries: Default::default(),
             tag_filter: TagFilter::All,
             graph_scope: TagFilter::All,
             graph_pos_cache: Default::default(),
@@ -1463,6 +1496,113 @@ impl App {
         spawn_pipeline(self.cfg.clone(), tx, self.stop_flag.clone(), ctrl_rx);
     }
 
+    /// Полноэкранное чтение записи: открывается кликом по карточке или кнопкой «Читать».
+    /// Текст целиком с прокруткой, внизу — те же действия, что на карточке.
+    fn read_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.reading_entry else { return };
+        let Some(idx) = self.entries.iter().position(|e| e.id == id) else {
+            self.reading_entry = None;
+            return;
+        };
+        let mut copy = false;
+        let mut del = false;
+        let mut toggle_edit = false;
+        let mut close = false;
+        let just_opened = self.reading_just_opened;
+        self.reading_just_opened = false;
+        let (time, from_mic, duration, tag) = {
+            let e = &self.entries[idx];
+            let time = chrono::DateTime::from_timestamp(e.ts, 0)
+                .map(|d| d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string())
+                .unwrap_or_default();
+            (time, e.from == "🎙 микрофон", e.duration, e.tags.first().cloned())
+        };
+        let tag_colors = self.cfg.tag_colors.clone();
+        let entry = &mut self.entries[idx];
+        let modal = egui::Modal::new("read_entry".into()).show(ctx, |ui| {
+            let screen = ctx.screen_rect();
+            ui.set_width((screen.width() * 0.82).min(780.0));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&time).strong());
+                ui.label(if from_mic { i18n::t("Микрофон") } else { "Telegram" });
+                ui.label(i18n::fmt(i18n::t("{} с"), &[&(duration)]));
+                if let Some(tag) = &tag {
+                    let c = tag_color(tag, &tag_colors);
+                    ui.add(tag_chip(tag.clone(), c, 12.5));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("✕").size(15.)).frame(false))
+                        .on_hover_text(i18n::t("Закрыть"))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if entry.editing {
+                ui.add(
+                    egui::TextEdit::multiline(&mut entry.text)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(10),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(screen.height() * 0.55)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&entry.text).size(18.))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let action = |label| egui::Button::new(label).min_size(egui::vec2(96., 32.)).corner_radius(6);
+                if ui.add(action(i18n::t("Копировать"))).clicked() {
+                    copy = true;
+                }
+                let edit_label = if entry.editing { i18n::t("Готово") } else { i18n::t("Изменить") };
+                if ui.add(action(edit_label)).clicked() {
+                    toggle_edit = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new(i18n::t("Удалить")))
+                        .min_size(egui::vec2(96., 32.)).corner_radius(6)).clicked() {
+                        del = true;
+                    }
+                });
+            });
+        });
+        if toggle_edit {
+            let e = &mut self.entries[idx];
+            e.editing = !e.editing;
+            if !e.editing {
+                self.links_dirty = true;
+                self.journal_dirty = true;
+                ctx.request_repaint();
+            }
+        }
+        if copy {
+            let text = self.entries[idx].text.clone();
+            let _ = paste::copy_only(&text);
+            self.paste_log = i18n::t("скопировано в буфер").into();
+            self.paste_at = ctx.input(|i| i.time);
+            self.prev_paste = self.paste_log.clone();
+        }
+        if del {
+            self.confirm_delete = Some(id);
+            self.reading_entry = None;
+            return;
+        }
+        if close || (modal.should_close() && !just_opened) {
+            self.reading_entry = None;
+            ctx.request_repaint();
+        }
+    }
+
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_delete else { return };
         let Some(entry) = self.entries.iter().find(|e| e.id == id) else {
@@ -1486,6 +1626,7 @@ impl App {
             });
         });
         if delete {
+            self.reading_entry = self.reading_entry.filter(|&x| x != id);
             self.entries.retain(|e| e.id != id);
             self.manual_links.retain(|&(a, b)| a != id && b != id);
             self.hidden_links.retain(|&(a, b)| a != id && b != id);
@@ -3748,6 +3889,7 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
                 .show(ctx, |ui| self.render_graph(ui));
+            self.read_modal(ctx);
             self.delete_dialog(ctx);
             self.tag_dialog(ctx);
             return;
@@ -4851,9 +4993,8 @@ impl eframe::App for App {
                 let mut tag_adds: Vec<(u64, String)> = Vec::new();
                 let mut tag_removes: Vec<(u64, String)> = Vec::new();
                 let mut tag_filter_jump: Option<TagFilter> = None;
-                let mut expand_toggle: Option<u64> = None;
-                let expanded_entries = self.expanded_entries.clone();
-                let searching = !self.filter.trim().is_empty();
+                let mut read_open: Option<u64> = None;
+                let reading_active = self.reading_entry.is_some();
                 let date_f = self.date_filter;
 
                 egui::ScrollArea::vertical()
@@ -4898,9 +5039,12 @@ impl eframe::App for App {
                                 .unwrap_or_else(|| "?".into());
 
                             ui.push_id(e.id, |ui| {
+                                // вертикальные полосы рядов с кнопками/ссылками: клик по карточке
+                                // открывает чтение, но клики по ним не должны срабатывать
+                                let mut rows_y: Vec<(f32, f32)> = Vec::new();
                                 let card_frame = appearance::card(ui).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
+                                    let hr = ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(&time).strong());
                                         ui.label(if e.from == "🎙 микрофон" {
                                             i18n::t("Микрофон")
@@ -4952,6 +5096,7 @@ impl eframe::App for App {
                                             },
                                         );
                                     });
+                                    rows_y.push((hr.response.rect.top() - 2., hr.response.rect.bottom() + 2.));
                                     if e.editing {
                                         ui.add(
                                             egui::TextEdit::multiline(&mut e.text)
@@ -4959,42 +5104,21 @@ impl eframe::App for App {
                                                 .desired_rows(3),
                                         );
                                     } else {
-                                        // в поиске длинные записи сворачиваем в превью,
-                                        // иначе карточка распирает на весь экран
-                                        let expanded = expanded_entries.contains(&e.id);
-                                        let limit = 400usize;
-                                        let long = e.text.chars().count() > limit;
-                                        if searching && long && !expanded {
-                                            let preview: String = e.text.chars().take(limit).collect();
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(format!("{}…", preview)).size(18.),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                            if ui.link(egui::RichText::new(i18n::t("показать целиком")).size(13.).weak()).clicked() {
-                                                expand_toggle = Some(e.id);
-                                            }
-                                        } else {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&e.text).size(18.),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                            if searching && long && expanded {
-                                                if ui.link(egui::RichText::new(i18n::t("свернуть")).size(13.).weak()).clicked() {
-                                                    expand_toggle = Some(e.id);
-                                                }
-                                            }
-                                        }
+                                        // карточка — всегда не больше трёх строк с многоточием;
+                                        // полный текст открывается кликом по карточке
+                                        let shown_text = truncate_lines(ui, &e.text, 18., ui.available_width(), 3);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(shown_text).size(18.),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
                                     }
                                     let mut related = linker::links_of(&links, e.id);
                                     related.retain(|(id, _)| summaries.contains_key(id));
                                     if !related.is_empty() && !e.editing {
-                                        ui.horizontal_wrapped(|ui| {
+                                        let lr = ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = egui::vec2(12., 3.);
                                             ui.spacing_mut().interact_size.y = 20.;
                                             ui.weak(i18n::fmt(i18n::t("Связи · {}"), &[&(related.len())]));
@@ -5011,10 +5135,14 @@ impl eframe::App for App {
                                                 }
                                             }
                                         });
+                                        rows_y.push((lr.response.rect.top() - 2., lr.response.rect.bottom() + 2.));
                                     }
                                     ui.add_space(2.);
-                                    ui.horizontal(|ui| {
+                                    let br = ui.horizontal(|ui| {
                                         let action = |label| egui::Button::new(label).min_size(egui::vec2(96., 32.)).corner_radius(6);
+                                        if ui.add(action(i18n::t("Читать"))).clicked() {
+                                            read_open = Some(e.id);
+                                        }
                                         if ui.add(action(i18n::t("Копировать"))).clicked() {
                                             copy_req = Some(e.text.clone());
                                         }
@@ -5039,9 +5167,40 @@ impl eframe::App for App {
                                             },
                                         );
                                     });
+                                    rows_y.push((br.response.rect.top() - 2., br.response.rect.bottom() + 2.));
                                 });
-                                if ui.rect_contains_pointer(card_frame.response.rect) {
+                                let card_rect = card_frame.response.rect;
+                                if ui.rect_contains_pointer(card_rect) {
                                     set_hover_entry(e.id);
+                                    // подсветка карточки под курсором: лёгкий фон + контур акцентом
+                                    let acc = ui.visuals().hyperlink_color;
+                                    ui.painter().rect_filled(
+                                        card_rect,
+                                        12.0,
+                                        egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 12),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        card_rect,
+                                        12.0,
+                                        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 150)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                // клик по карточке (вне рядов с кнопками и ссылками) — чтение целиком;
+                                // когда модалка уже открыта, пропускаем: геометрический детект
+                                // иначе пробивает сквозь неё и открывает карточку под ней
+                                if !e.editing && !reading_active {
+                                    let click_pos = ui.input(|i| {
+                                        // latest_pos, а не interact_pos: клик по неинтерактивному
+                                        // тексту тоже должен открывать чтение
+                                        if i.pointer.primary_clicked() { i.pointer.latest_pos() } else { None }
+                                    });
+                                    if let Some(pos) = click_pos {
+                                        let in_row = rows_y.iter().any(|&(t, b)| pos.y >= t && pos.y <= b);
+                                        if card_rect.contains(pos) && !in_row {
+                                            read_open = Some(e.id);
+                                        }
+                                    }
                                 }
                                 if scroll_target == Some(e.id) {
                                     ui.scroll_to_cursor(Some(egui::Align::Center));
@@ -5068,10 +5227,9 @@ impl eframe::App for App {
                     self.scroll_to = Some(target);
                     self.filter.clear();
                 }
-                if let Some(id) = expand_toggle {
-                    if !self.expanded_entries.remove(&id) {
-                        self.expanded_entries.insert(id);
-                    }
+                if let Some(id) = read_open {
+                    self.reading_entry = Some(id);
+                    self.reading_just_opened = true;
                 }
                 if let Some((root, drill)) = panel_open {
                     self.link_panel = Some(LinkPanel {
@@ -5148,6 +5306,7 @@ impl eframe::App for App {
                 }
                 if confirm_id.is_some() { self.confirm_delete = confirm_id; }
             });
+        self.read_modal(ctx);
         self.delete_dialog(ctx);
         self.tag_dialog(ctx);
         self.tag_delete_dialog(ctx);

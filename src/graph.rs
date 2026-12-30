@@ -3,12 +3,9 @@ use eframe::egui::{vec2, Pos2};
 const GAP: f32 = 96.0;
 
 pub fn radius(degree: usize, scale: f32) -> f32 {
-    let size = if degree == 0 {
-        4.5
-    } else {
-        7.0 + degree.min(8) as f32
-    };
-    size.min(GAP * scale * 0.32)
+    // минимум ~24px диаметром на экране, чтобы узел всегда был виден и кликабелен
+    let size = 12.0 + degree.min(8) as f32 * 0.8;
+    size.min(GAP * scale * 0.32).max(12.0)
 }
 
 // Springs are soft; resolve collisions last, including between unrelated notes.
