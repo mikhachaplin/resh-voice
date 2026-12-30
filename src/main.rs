@@ -3487,6 +3487,9 @@ impl eframe::App for App {
                         self.show_pin_setup = false;
                         self.journal_dirty = true; // перезаписать журнал уже зашифрованным
                         log_line("pin установлен");
+                        if self.cfg.telegram_token.trim().is_empty() {
+                            self.bot_wizard = Some(0);
+                        }
                     }
                 }
                 ui.add_space(14.0);
@@ -3498,6 +3501,9 @@ impl eframe::App for App {
                     save_config(&self.cfg);
                     self.show_pin_setup = false;
                     log_line("pin пропущен пользователем");
+                    if self.cfg.telegram_token.trim().is_empty() {
+                        self.bot_wizard = Some(0);
+                    }
                 }
             });
             return;
@@ -4577,7 +4583,7 @@ impl eframe::App for App {
                                 }
                                 let mut b = egui::Button::new(rt).corner_radius(10);
                                 if on {
-                                    b = b.fill(ui.visuals().hyperlink_color);
+                                    b = b.fill(egui::Color32::from_rgb(0, 112, 98));
                                 }
                                 b
                             };
@@ -4785,8 +4791,7 @@ impl eframe::App for App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let danger = ui.visuals().error_fg_color;
-                                                if ui.add(egui::Button::new(egui::RichText::new("Удалить").color(danger))
+                                                if ui.add(egui::Button::new(egui::RichText::new("Удалить"))
                                                     .min_size(egui::vec2(96., 32.)).corner_radius(6)).clicked() {
                                                     confirm_id = Some(e.id);
                                                 }
