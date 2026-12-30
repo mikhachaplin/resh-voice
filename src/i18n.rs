@@ -576,6 +576,8 @@ fn en(s: &'static str) -> Option<&'static str> {
             "•  microphone dictation into any input field — via hotkey\n•  Telegram voice messages become notes on your PC\n•  journal with search, tags and a link graph between entries\n•  everything runs locally: no clouds, journal encrypted"
         }
         "← назад" => "← back",
+        "показать целиком" => "show in full",
+        "свернуть" => "collapse",
 
         _ => return None,
     })

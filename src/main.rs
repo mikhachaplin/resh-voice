@@ -929,6 +929,7 @@ struct App {
     filter: String,
     confirm_delete: Option<u64>,
     expanded_links: std::collections::HashSet<u64>,
+    expanded_entries: std::collections::HashSet<u64>,
     tag_filter: TagFilter,
     graph_scope: TagFilter,
     graph_pos_cache: std::collections::HashMap<String, std::collections::HashMap<u64, egui::Pos2>>,
@@ -1368,6 +1369,7 @@ impl App {
             filter: String::new(),
             confirm_delete: None,
             expanded_links: Default::default(),
+            expanded_entries: Default::default(),
             tag_filter: TagFilter::All,
             graph_scope: TagFilter::All,
             graph_pos_cache: Default::default(),
@@ -3623,7 +3625,11 @@ impl eframe::App for App {
                 if let Some(e) = self.entries.iter().find(|e| e.id == hover_id) {
                     let text = e.text.clone();
                     ctx.copy_text(text);
-                    self.status = i18n::t("текст записи скопирован").into();
+                    // тот же тост, что у кнопки «Копировать»; ставим время напрямую,
+                    // чтобы повторное копирование подряд тоже показало уведомление
+                    self.paste_log = i18n::t("скопировано в буфер").into();
+                    self.paste_at = ctx.input(|i| i.time);
+                    self.prev_paste = self.paste_log.clone();
                 }
             }
         }
@@ -4845,6 +4851,9 @@ impl eframe::App for App {
                 let mut tag_adds: Vec<(u64, String)> = Vec::new();
                 let mut tag_removes: Vec<(u64, String)> = Vec::new();
                 let mut tag_filter_jump: Option<TagFilter> = None;
+                let mut expand_toggle: Option<u64> = None;
+                let expanded_entries = self.expanded_entries.clone();
+                let searching = !self.filter.trim().is_empty();
                 let date_f = self.date_filter;
 
                 egui::ScrollArea::vertical()
@@ -4950,13 +4959,37 @@ impl eframe::App for App {
                                                 .desired_rows(3),
                                         );
                                     } else {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&e.text).size(18.),
-                                            )
-                                            .wrap()
-                                            .selectable(true),
-                                        );
+                                        // в поиске длинные записи сворачиваем в превью,
+                                        // иначе карточка распирает на весь экран
+                                        let expanded = expanded_entries.contains(&e.id);
+                                        let limit = 400usize;
+                                        let long = e.text.chars().count() > limit;
+                                        if searching && long && !expanded {
+                                            let preview: String = e.text.chars().take(limit).collect();
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!("{}…", preview)).size(18.),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                            if ui.link(egui::RichText::new(i18n::t("показать целиком")).size(13.).weak()).clicked() {
+                                                expand_toggle = Some(e.id);
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&e.text).size(18.),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                            if searching && long && expanded {
+                                                if ui.link(egui::RichText::new(i18n::t("свернуть")).size(13.).weak()).clicked() {
+                                                    expand_toggle = Some(e.id);
+                                                }
+                                            }
+                                        }
                                     }
                                     let mut related = linker::links_of(&links, e.id);
                                     related.retain(|(id, _)| summaries.contains_key(id));
@@ -5035,6 +5068,11 @@ impl eframe::App for App {
                     self.scroll_to = Some(target);
                     self.filter.clear();
                 }
+                if let Some(id) = expand_toggle {
+                    if !self.expanded_entries.remove(&id) {
+                        self.expanded_entries.insert(id);
+                    }
+                }
                 if let Some((root, drill)) = panel_open {
                     self.link_panel = Some(LinkPanel {
                         root,
@@ -5045,6 +5083,8 @@ impl eframe::App for App {
                 if let Some(text) = copy_req {
                     let _ = paste::copy_only(&text);
                     self.paste_log = i18n::t("скопировано в буфер").into();
+                    self.paste_at = ui.ctx().input(|i| i.time);
+                    self.prev_paste = self.paste_log.clone();
                 }
                 if edit_done {
                     self.links_dirty = true;
