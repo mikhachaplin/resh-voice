@@ -4830,7 +4830,7 @@ impl eframe::App for App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
                                 .desired_width(160.0)
-                                .hint_text(i18n::t("Поиск в расшифровках")),
+                                .hint_text(i18n::t("поиск по записям…")),
                         );
                         // фильтр по дате: список дней с количеством заметок
                         let today = chrono::Local::now().date_naive();
@@ -5060,13 +5060,39 @@ impl eframe::App for App {
                                                 } else {
                                                     ("☆", ui.visuals().weak_text_color())
                                                 };
-                                                if ui
-                                                    .add(egui::Button::new(
-                                                        egui::RichText::new(star).size(17.).color(col),
-                                                    ).frame(false))
-                                                    .on_hover_text(i18n::t("избранное"))
-                                                    .clicked()
-                                                {
+                                                // звезда без рамки в покое, но с реакцией на наведение:
+                                                // мягкий фон и более яркий значок
+                                                let (star_rect, star_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(26.0, 24.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let star_hov = star_resp.hovered();
+                                                if star_hov {
+                                                    ui.painter().rect_filled(
+                                                        star_rect,
+                                                        6.0,
+                                                        ui.visuals().widgets.hovered.bg_fill,
+                                                    );
+                                                }
+                                                let star_col = if star_hov {
+                                                    if e.fav {
+                                                        egui::Color32::from_rgb(240, 200, 90)
+                                                    } else {
+                                                        ui.visuals().strong_text_color()
+                                                    }
+                                                } else {
+                                                    col
+                                                };
+                                                ui.painter().text(
+                                                    star_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    star,
+                                                    egui::FontId::proportional(17.0),
+                                                    star_col,
+                                                );
+                                                let star_clicked = star_resp.clicked();
+                                                star_resp.on_hover_text(i18n::t("избранное"));
+                                                if star_clicked {
                                                     fav_toggles.push(e.id);
                                                 }
                                                 // метка записи — в правом верхнем углу перед звездой;
@@ -5174,15 +5200,12 @@ impl eframe::App for App {
                                     set_hover_entry(e.id);
                                     // подсветка карточки под курсором: лёгкий фон + контур акцентом
                                     let acc = ui.visuals().hyperlink_color;
-                                    ui.painter().rect_filled(
-                                        card_rect,
-                                        12.0,
-                                        egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 12),
-                                    );
+                                    // только тонкий контур: заливка даже с малой альфой на тёмной
+                                    // теме даёт заметный зелёный перелив и спорит с карточкой
                                     ui.painter().rect_stroke(
                                         card_rect,
                                         12.0,
-                                        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 150)),
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 110)),
                                         egui::StrokeKind::Inside,
                                     );
                                 }

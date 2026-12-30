@@ -418,7 +418,6 @@ fn en(s: &'static str) -> Option<&'static str> {
         "■ Стоп" => "■ Stop",
         "● Записать" => "● Record",
         "то же, что клавиша {}" => "same as the {} key",
-        "Поиск в расшифровках" => "Search transcriptions",
         "Здесь появятся расшифровки" => "Transcriptions will appear here",
         "Отправьте голосовое боту или нажмите {} для записи." => {
             "Send a voice message to the bot or press {} to record."
@@ -577,6 +576,7 @@ fn en(s: &'static str) -> Option<&'static str> {
         }
         "← назад" => "← back",
         "Читать" => "Read",
+        "поиск по записям…" => "search entries…",
         "показать целиком" => "show in full",
         "свернуть" => "collapse",
 
